@@ -38,9 +38,11 @@ pub struct Config {
     pub tabs: TabsCfg,
     pub glass: GlassCfg,
     pub dock: DockCfg,
+    pub menubar: MenubarCfg,
     pub launcher: LauncherCfg,
     pub combos: CombosCfg,
     pub radial: RadialCfg,
+    pub desk: DeskCfg,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +106,14 @@ pub struct Appearance {
     pub bounce: f32,
     /// Animation speed multiplier (2.0 = twice as fast).
     pub animation_speed: f32,
+    /// Page switch length (Alcove): 1.0 = normal, 2.0 = twice as long.
+    pub page_time: f32,
+    /// How much the notch body springs when you switch pages (Alcove): 0 = none, 1 = bouncy.
+    pub page_spring: f32,
+    /// Open notch closing length (Alcove): 1.0 = normal, 2.0 = twice as long.
+    pub close_time: f32,
+    /// Notch opening length (Alcove): 1.0 = normal, 2.0 = twice as long.
+    pub open_time: f32,
     /// "auto" (from album art) or "#RRGGBB".
     pub accent: String,
     /// Overall look: "beams" (glowing beams everywhere), "calm" (beams only on volume, brightness
@@ -117,8 +127,22 @@ pub struct Appearance {
     /// Draw the content once and only move/fade the picture while the notch opens, closes or
     /// switches pages (much less work per frame).
     pub motion_cache: bool,
+    /// Real Gaussian blur (false = the quicker shrink-and-stretch blur).
+    pub true_blur: bool,
     /// Alcove: the bottom edge of the open notch softens into a light blur.
     pub bottom_fade: bool,
+    /// A floating island instead of the notch that hangs from the top edge.
+    pub island: bool,
+    /// Move the notch away from the middle of the top edge, in logical pixels (right / down are positive).
+    /// Moving it down turns it into the floating island.
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// Keep re-asserting "always on top" so other topmost windows do not cover the notch.
+    pub keep_on_top: bool,
+    /// Weather icons drawn as frosted glass (off = the plain line icons).
+    pub glass_icons: bool,
+    /// The weather icons move: rain falls, snow drifts, the sun turns.
+    pub animated_icons: bool,
     /// Alcove: the open notch's edge bends what is behind it, like thick glass.
     pub glass_look: bool,
     /// Alcove: while media is playing and the notch is open, the glass edge keeps up with what is
@@ -130,6 +154,9 @@ pub struct Appearance {
     pub lite_motion: bool,
     /// Icons are drawn in white or grey whatever colour a page gives them (no coloured tints).
     pub mono_icons: bool,
+    /// Page switches: false = the page slides and fades (default), true = the old page blurs out
+    /// and the new one blurs in, in place.
+    pub page_blur: bool,
     /// Most frames a second the notch draws while it moves (30 - 240). 60 is smooth and light; raise it on a fast display for
     /// even smoother motion at a higher CPU cost.
     pub max_fps: f32,
@@ -146,19 +173,31 @@ impl Default for Appearance {
             collapsed_opacity: 1.0,
             expanded_opacity: 1.0,
             blur: true,
-            shadow: false,
+            shadow: true,
             bounce: 0.3,
             animation_speed: 1.0,
+            page_time: 1.0,
+            page_spring: 0.4,
+            close_time: 1.0,
+            open_time: 1.0,
             accent: "auto".into(),
             look: "tuna".into(),
             white_beams: false,
             clock_style: "roll".into(),
             motion_cache: true,
+            true_blur: true,
             bottom_fade: true,
+            island: false,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            keep_on_top: true,
+            glass_icons: true,
+            animated_icons: true,
             glass_look: true,
             glass_live: true,
             lite_motion: true,
             mono_icons: true,
+            page_blur: false,
             max_fps: 60.0,
             scale: 1.0,
         }
@@ -188,6 +227,9 @@ pub struct Hotkeys {
     /// The window switcher (replaces Alt+Tab): a row of the open windows with a picture of each; Tab or the
     /// arrow keys choose, Enter or letting go of Alt opens. Shift added to these keys goes backwards.
     pub launcher_switch: String,
+    /// Swipe three fingers sideways on a precision touchpad to open the window switcher and move through it;
+    /// lifting the fingers opens the chosen window. Turn off Windows' own three-finger gestures first. Needs a restart.
+    pub switch_swipe: bool,
     /// Maximise the window in front (press again to put it back). Caught by a low-level hook, so Win+F works
     /// even though Windows wants it.
     pub window_max: String,
@@ -212,6 +254,7 @@ impl Default for Hotkeys {
             launcher_ai: "Win+G".into(),
             launcher_run: "Win+R".into(),
             launcher_switch: "Alt+Tab".into(),
+            switch_swipe: true,
             window_max: "Win+F".into(),
             window_close: "Win+Q".into(),
             radial: "Win+M".into(),
@@ -432,6 +475,13 @@ impl Default for ShelfCfg {
     }
 }
 
+/// Desktop widgets (Settings → Widgets): "id|size|x|y" for each one that is on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeskCfg {
+    pub items: Vec<String>,
+}
+
 /// The radial menu (hotkey: `[hotkeys] radial`): two rings of eight apps around the pointer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -518,6 +568,69 @@ pub struct LauncherCfg {
     pub single_box: bool,
     /// The single box is a square in the middle of a narrower card (off = one wide box).
     pub square_box: bool,
+    /// The Alcove look only: the launcher hotkeys open the launcher inside the notch (false = Tuna's launcher).
+    pub alcove: bool,
+    /// The launcher floats like a Dynamic Island while the notch stays a notch.
+    pub island_style: bool,
+    /// The launcher looks like macOS 27's Spotlight with Siri: one black pill, the results drop out of it, and
+    /// search and Gemini are one thing (Gemini dressed as Siri).
+    pub mac27: bool,
+    /// Mac 27: how bright the chosen row's edge is (0..1), and how far it runs from the top left and the
+    /// bottom right corner (0.1..1).
+    pub glow: f32,
+    pub glow_reach: f32,
+    /// Mac 27: how strongly Windows' live blur shows behind the search bar, the Siri card and the results
+    /// panel (0 = clear, 1 = full).
+    pub blur_bar: f32,
+    pub blur_card: f32,
+    pub blur_panel: f32,
+    /// Mac 27: the glassy live blur (richer colour); off = the classic one.
+    pub glass_fx: bool,
+    /// Mac 27: how much the glass bends what is behind it at its edge (0 = not at all).
+    pub glass_lens: f32,
+    /// The glass edge bend on the dock too (it keeps the live picture running while the dock shows).
+    pub glass_dock: bool,
+    /// The glass's rim shows what lies just past its edge, squeezed in (Apple's way); off = what is inside it.
+    pub glass_out: bool,
+    /// The launcher's own blur (0 = Windows' blur; else Notch-Land blurs it this much, 0 - 1).
+    pub own_blur: f32,
+    /// The results' blur fades all the way to a light blur toward the bottom (off: it fades gently).
+    pub blur_fade_strong: bool,
+    /// The launcher's glass as light glass: a very light blur (4 px), the rest refraction with a big saturation boost, so
+    /// the words stay easy to read (off: the blur as it is).
+    pub glass_light: bool,
+    /// How much the launcher's bottom edge stretches the words as they leave (0 = like the other edges, 1 = full).
+    pub glass_stretch: f32,
+    /// How much colour fringe (rainbow) the live glass has at its edges (0 = none, 1 = strong).
+    pub glass_fringe: f32,
+    /// Apple's Liquid Glass: how much the live glass blurs (x the usual, 0.25 - 1.5).
+    pub glass_blur_k: f32,
+    /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
+    pub glass_tint_hue: f32,
+    pub glass_tint: f32,
+    /// How much glass swells and wobbles when it is pressed (1 = as designed).
+    pub glass_jelly: f32,
+    /// The highlights on the glass take their light from the pointer.
+    pub glass_light_follow: bool,
+    /// A soft shadow round the launcher's glass, lighter over light backgrounds (0 = none).
+    pub glass_shadow: f32,
+    /// The refraction grows in as glass appears, instead of the glass only fading in.
+    pub glass_materialize: bool,
+    /// The glass: how wide its bending rim is (screen pixels) and how deep it bends.
+    pub glass_band: f32,
+    pub glass_pull: f32,
+    /// Mac 27: how big the Siri orb is (1 = 74 dips) and how far down it sits from the bar (dips).
+    pub orb_size: f32,
+    pub orb_y: f32,
+    /// Mac 27: "Ask Siri" in Explorer's right-click menu for files.
+    pub ask_siri_menu: bool,
+    /// Mac 27: how wide the search bar is (1 = the original width, 2 = twice as wide).
+    pub bar_width: f32,
+    /// Mac 27: the lit edge of the bar, the results and the Siri window: thickness, brightness (1 = default) and
+    /// how far the light runs from each corner before it fades out.
+    pub lit_width: f32,
+    pub lit_bright: f32,
+    pub lit_fade: f32,
     /// Handed over by the app, not stored here: the Gemini settings, whether media is playing, and
     /// the dock's rim (the launcher's rim follows it).
     #[serde(skip)]
@@ -545,6 +658,39 @@ impl Default for LauncherCfg {
             live: true,
             single_box: true,
             square_box: false,
+            alcove: true,
+            island_style: false,
+            mac27: false,
+            glow: 0.4,
+            glow_reach: 0.5,
+            blur_bar: 0.65,
+            blur_card: 0.65,
+            blur_panel: 0.65,
+            glass_fx: false,
+            glass_lens: 0.0,
+            glass_dock: false,
+            glass_out: false,
+            own_blur: 0.0,
+            glass_light: false,
+            glass_stretch: 1.0,
+            glass_fringe: 0.35,
+            glass_blur_k: 1.0,
+            glass_tint_hue: 210.0,
+            glass_tint: 0.0,
+            glass_jelly: 1.0,
+            glass_light_follow: true,
+            glass_shadow: 0.5,
+            glass_materialize: true,
+            blur_fade_strong: false,
+            glass_band: 24.0,
+            glass_pull: 1.0,
+            orb_size: 1.4,
+            orb_y: 0.0,
+            ask_siri_menu: false,
+            bar_width: 1.0,
+            lit_width: 0.95,
+            lit_bright: 1.0,
+            lit_fade: 0.26,
             search_url: "https://www.google.com/search?q=".to_string(),
             gemini: GeminiCfg::default(),
             media_playing: false,
@@ -558,6 +704,22 @@ impl LauncherCfg {
     fn clamped(&mut self) {
         self.blur = self.blur.clamp(0.0, 1.0);
         self.dark = self.dark.clamp(0.2, 0.95);
+        // ALWAYS_LIVE: Windows' live blur is always on behind the launcher (no switch for it)
+        self.glass = true;
+        self.live = true;
+        self.blur_bar = self.blur_bar.clamp(0.0, 1.0);
+        self.blur_card = self.blur_card.clamp(0.0, 1.0);
+        self.blur_panel = self.blur_panel.clamp(0.0, 1.0);
+        self.glass_lens = self.glass_lens.clamp(0.0, 1.0);
+        // the glass's old starting rim and bend (445) move to Apple's thin, gentle one
+        if (self.glass_band - 90.0).abs() < 0.01 && (self.glass_pull - 2.1).abs() < 0.001 {
+            self.glass_band = 24.0;
+            self.glass_pull = 1.0;
+        }
+        self.bar_width = if self.bar_width.is_finite() { self.bar_width.clamp(1.0, 2.0) } else { 1.0 };
+        self.lit_width = self.lit_width.clamp(0.4, 2.5);
+        self.lit_bright = self.lit_bright.clamp(0.0, 2.0);
+        self.lit_fade = self.lit_fade.clamp(0.08, 0.45);
         self.tint = self.tint.clamp(0.0, 0.6);
         self.size = self.size.clamp(0.5, 1.5);
         self.folders.truncate(20);
@@ -568,6 +730,72 @@ impl LauncherCfg {
     }
 }
 
+/// The top bar: a menu bar across the top of the screen in the style of the macOS one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenubarCfg {
+    pub enabled: bool,
+    /// Slide the bar away until the pointer touches the top edge.
+    pub auto_hide: bool,
+    /// 24-hour clock (false: 6:42 PM).
+    pub clock_24h: bool,
+    /// A dark wash behind the words (0 = clear), for busy wallpapers.
+    pub opacity: f32,
+    /// Menus drawn as frosted glass cards, like the control center (off: one plain panel).
+    pub glass_menus: bool,
+    /// How strong the blur behind the glass cards is (0.2 = see-through, 1 = full).
+    pub glass_blur: f32,
+    /// White rims on the Control Center's buttons and cards (off: no rims, and the glass bends harder at the corners).
+    pub cc_rims: bool,
+    /// The macOS volume and brightness pop-ups under the top bar (off: the notch shows them).
+    pub mac_hud: bool,
+    /// The Control Center, the volume pop-up and the Sound mixer as clear glass (a hairline edge, a gentle blur).
+    pub clear_glass: bool,
+    /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
+    pub thick_glass: bool,
+    /// Liquid glass on the bar, its panels, the launcher, the dock and the pop-ups (off: plain blur; the desktop widgets
+    /// keep theirs either way).
+    pub liquid_glass: bool,
+    /// Lighter glass: what moves behind it is redrawn about 60 times a second, no colour fringe, a coarser frost.
+    pub glass_lite: bool,
+    /// Hot corners: what resting the pointer in each corner of the main screen does ("off", "mission", "desktop",
+    /// "notifications", "lock", "spotlight").
+    pub corner_tl: String,
+    pub corner_tr: String,
+    pub corner_bl: String,
+    pub corner_br: String,
+}
+
+impl Default for MenubarCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_hide: false,
+            clock_24h: false,
+            opacity: 0.0,
+            glass_menus: true,
+            glass_blur: 0.2,
+            cc_rims: false,
+            mac_hud: true,
+            clear_glass: true,
+            thick_glass: true,
+            liquid_glass: true,
+            glass_lite: true,
+            corner_tl: "off".into(),
+            corner_tr: "off".into(),
+            corner_bl: "mission".into(),
+            corner_br: "desktop".into(),
+        }
+    }
+}
+
+impl MenubarCfg {
+    fn clamped(&mut self) {
+        self.opacity = self.opacity.clamp(0.0, 0.9);
+        self.glass_blur = self.glass_blur.clamp(0.0, 1.0);
+    }
+}
+
 /// The dock at the bottom of the screen.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -575,6 +803,8 @@ pub struct DockCfg {
     pub enabled: bool,
     /// Icon size in logical pixels.
     pub icon_size: f32,
+    /// The genie effect: a minimized window pours down into its icon in the dock.
+    pub genie: bool,
     /// How much an icon grows under the pointer (1.0 = not at all).
     pub magnify: f32,
     /// Also show the apps that are open but not pinned.
@@ -603,6 +833,12 @@ pub struct DockCfg {
     /// The dock's edge bends the screen behind it like thick glass (the look is Settings -> Glass). It copies the
     /// screen once, so the dock is hidden from screenshots while this is on.
     pub refract: bool,
+    /// The icons as clear glass (macOS 26's clear look).
+    pub clear_icons: bool,
+    /// Every icon as a tile of thick glass, its edge bending the picture with a colour fringe and flares of light.
+    pub glass_icons: bool,
+    /// The glass icons tinted: grey glass, the symbol in light grey.
+    pub tinted_icons: bool,
 }
 
 impl Default for DockCfg {
@@ -610,6 +846,7 @@ impl Default for DockCfg {
         Self {
             enabled: true,
             icon_size: 56.0,
+            genie: true,
             magnify: 1.6,
             show_running: true,
             bottom_margin: 6.0,
@@ -624,6 +861,9 @@ impl Default for DockCfg {
             glass: true,
             blur: 0.25,
             refract: true,
+            clear_icons: false,
+            glass_icons: true,
+            tinted_icons: false,
         }
     }
 }
@@ -636,6 +876,8 @@ impl DockCfg {
         self.opacity = self.opacity.clamp(0.1, 1.0);
         self.blur = self.blur.clamp(0.0, 1.0);
         self.hide_apps.truncate(60);
+        // Windows' live blur is always on behind the dock (how strong: `blur`)
+        self.glass = true;
         self.rim_width = self.rim_width.clamp(0.0, 4.0);
         self.rim_bright = self.rim_bright.clamp(0.0, 1.0);
         self.items.truncate(40);
@@ -771,23 +1013,68 @@ pub struct GeminiCfg {
     /// GEMINI_API_KEY in a .env file.
     pub model: String,
     pub endpoint: String,
+    /// Which service answers the launcher: "groq" (needs a Groq key) or "gemini". When the chosen one has no
+    /// key, or is busy, the other one is used. The Groq key is read like the Gemini key (Settings → Gemini).
+    pub provider: String,
+    pub groq_model: String,
+    pub groq_endpoint: String,
     pub max_tokens: u32,
     pub system_prompt: String,
+    /// "Let Siri see your screen": a small picture of the screen goes with each question (off until switched on).
+    pub see_screen: bool,
+    /// The order Siri asks its services in (ids from `AI_SERVICES`; empty: the old order, from `provider`).
+    pub order: Vec<String>,
+    /// OpenRouter's paid model (used with the OpenRouter key; it spends the account's credit).
+    pub or_model: String,
 }
-
 impl Default for GeminiCfg {
     fn default() -> Self {
         Self {
-            model: "gemini-2.5-flash".into(),
+            model: "gemini-4-hydrogen".into(),
             endpoint: "https://generativelanguage.googleapis.com/v1beta".into(),
+            provider: "groq".into(),
+            groq_model: "openai/gpt-oss-20b".into(),
+            groq_endpoint: "https://api.groq.com/openai/v1".into(),
             max_tokens: 2048,
             system_prompt: "You are a helpful assistant living in a small desktop notch. \
                 Keep answers short and clear. Plain text, no markdown headings."
                 .into(),
+            see_screen: false,
+            order: Vec::new(),
+            or_model: "anthropic/claude-haiku-5.5".into(),
         }
     }
 }
 
+/// Every service Siri can ask, as (id, short name for Settings).
+pub const AI_SERVICES: [(&str, &str); 5] = [
+    ("groq", "Groq"),
+    ("cloudflare", "Cloudflare"),
+    ("gemini", "Gemini"),
+    ("openrouter_free", "OR free"),
+    ("openrouter_paid", "OR paid"),
+];
+
+impl GeminiCfg {
+    /// The order Siri asks its services in: the saved one (unknown names left out, missing ones added at the end),
+    /// or, before one is saved, the old order from "Answer with"; OpenRouter's free model, then its paid one, last.
+    pub fn order_ids(&self) -> Vec<String> {
+        let base: Vec<String> = if !self.order.is_empty() {
+            self.order.clone()
+        } else if self.provider.trim().eq_ignore_ascii_case("gemini") {
+            ["gemini", "cloudflare", "groq"].iter().map(|s| s.to_string()).collect()
+        } else {
+            ["groq", "cloudflare", "gemini"].iter().map(|s| s.to_string()).collect()
+        };
+        let mut out: Vec<String> = Vec::new();
+        for id in base.iter().map(String::as_str).chain(AI_SERVICES.iter().map(|s| s.0)) {
+            if AI_SERVICES.iter().any(|s| s.0 == id) && !out.iter().any(|o| o == id) {
+                out.push(id.to_string());
+            }
+        }
+        out
+    }
+}
 /// Where "Check for updates" (Settings → General) looks for new releases.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -998,7 +1285,14 @@ pub fn load() -> LoadResult {
     let path = config_path();
     match std::fs::read_to_string(&path) {
         Ok(text) => match toml::from_str::<Config>(&text) {
-            Ok(c) => LoadResult::Ok(c.sanitized()),
+            Ok(mut c) => {
+                // the old default is switched over, once
+                if c.gemini.model.trim() == "gemini-2.5-flash" {
+                    c.gemini.model = "gemini-4-hydrogen".into();
+                    set_value("gemini", "model", "\"gemini-4-hydrogen\"");
+                }
+                LoadResult::Ok(c.sanitized())
+            }
             Err(e) => LoadResult::Invalid(e.message().to_string()),
         },
         Err(_) => {
@@ -1063,8 +1357,16 @@ impl Config {
         a.expanded_opacity = a.expanded_opacity.clamp(0.2, 1.0);
         a.bounce = a.bounce.clamp(0.0, 1.0);
         a.animation_speed = a.animation_speed.clamp(0.25, 4.0);
+        a.page_time = a.page_time.clamp(0.4, 2.5);
+        a.page_spring = a.page_spring.clamp(0.0, 1.0);
+        a.close_time = a.close_time.clamp(0.4, 2.5);
+        a.open_time = a.open_time.clamp(0.4, 2.5);
         a.scale = a.scale.clamp(0.5, 2.5);
+        a.offset_x = a.offset_x.clamp(-3000.0, 3000.0);
+        a.offset_y = a.offset_y.clamp(0.0, 1500.0);
         a.max_fps = a.max_fps.clamp(30.0, 240.0);
+        // the soft blur along the bottom edge was taken out
+        a.bottom_fade = false;
         self.clipboard.history = self.clipboard.history.clamp(1, 30);
         self.voice.max_seconds = self.voice.max_seconds.clamp(5, 780);
         self.osd.volume_step = self.osd.volume_step.clamp(1, 25);
@@ -1072,6 +1374,7 @@ impl Config {
         self.weather.refresh_minutes = self.weather.refresh_minutes.clamp(5, 360);
         self.glass.clamped();
         self.dock.clamped();
+        self.menubar.clamped();
         self.launcher.clamped();
         self.combos.items.truncate(24);
         self.radial.fix();
@@ -1113,10 +1416,16 @@ expanded_width = 720
 collapsed_opacity = 1.0
 expanded_opacity = 1.0
 blur = true
-shadow = false
+shadow = true
 # 0 = no overshoot ... 1 = very bouncy
 bounce = 0.3
 animation_speed = 1.0
+# Alcove: how long a page switch, the notch closing and the notch opening take (1.0 = normal, higher = slower)
+page_time = 1.0
+# Alcove: how much the notch body springs when you switch pages (0 = none, 1 = bouncy)
+page_spring = 0.4
+close_time = 1.0
+open_time = 1.0
 # "tuna" (liquid glass, capsule gauges, control center, the launcher's deep blue), "alcove" (island layouts,
 # clock and weather home, page dots) or "nothing" (dot-matrix glyph lights, red accent)
 look = "tuna"
@@ -1126,8 +1435,16 @@ white_beams = false
 clock_style = "roll"
 # Draw content once and only move/fade it while opening, closing and switching pages
 motion_cache = true
+# Real Gaussian blur (false = the quicker, rougher blur)
+true_blur = true
 # Alcove: the bottom edge of the open notch softens into a light blur
 bottom_fade = true
+# false = the notch that hangs from the top edge, true = a floating Dynamic Island
+island = false
+# Weather icons as frosted glass (false = plain line icons)
+glass_icons = true
+# The weather icons move (rain falls, snow drifts, the sun turns)
+animated_icons = true
 # Alcove: the notch's edge bends what is behind it (false = plain glass)
 glass_look = true
 # Alcove: while media plays and the notch is open, the glass edge keeps up with what is behind it
@@ -1138,6 +1455,8 @@ glass_live = true
 lite_motion = true
 # Monochrome icons: every icon is white or grey, no coloured tints or halos. false = coloured icons
 mono_icons = true
+# Page switches: false = the page slides and fades, true = the old page blurs out and the new one blurs in
+page_blur = false
 # Most frames a second while the notch moves (30 - 240). 60 is smooth and light; raise it on a fast display
 # for smoother motion at a higher CPU cost.
 max_fps = 60
@@ -1167,6 +1486,10 @@ launcher_run = "Win+R"
 # The window switcher in place of Alt+Tab: a row of your open windows, each with a picture. Tab or the arrow keys
 # choose, Enter (or letting go of Alt after Tab) opens it. Leave empty to keep the Windows Alt+Tab.
 launcher_switch = "Alt+Tab"
+# Swipe three fingers sideways on a precision touchpad to open that switcher and move through it; lifting the
+# fingers opens the chosen window. Windows' own three-finger gestures must be off for this (Settings >
+# Bluetooth & devices > Touchpad > Three-finger gestures > Nothing). Needs a restart of Notch-Land.
+switch_swipe = true
 # Maximise the window in front (press again to put it back). Leave empty to turn it off.
 window_max = "Win+F"
 # Close the window in front. Leave empty to turn it off.
@@ -1302,8 +1625,13 @@ refresh_minutes = 20
 # Your Gemini key is NOT stored here: paste it in Settings → Gemini, or add
 #   GEMINI_API_KEY=...
 # to a .env file. Get one at https://aistudio.google.com/apikey
-model = "gemini-2.5-flash"
+model = "gemini-4-hydrogen"
 endpoint = "https://generativelanguage.googleapis.com/v1beta"
+# Who answers the launcher: "groq" or "gemini" (the other one steps in when this one is busy or has no key).
+# The Groq key is NOT stored here either: Settings → Gemini, or GROQ_API_KEY=... in a .env file.
+provider = "groq"
+groq_model = "openai/gpt-oss-20b"
+groq_endpoint = "https://api.groq.com/openai/v1"
 max_tokens = 2048
 system_prompt = "You are a helpful assistant living in a small desktop notch. Keep answers short and clear. Plain text, no markdown headings."
 
@@ -1379,6 +1707,48 @@ live = true
 single_box = true
 # The single box is a square (false = one wide box); it still splits into two boxes when asked for
 square_box = false
+# The Alcove look only: the launcher hotkeys open the launcher inside the notch (false = Tuna's launcher)
+alcove = true
+# The launcher floats like a Dynamic Island (the notch itself stays a notch)
+island_style = false
+# The Mac 27 look: one black pill, the results drop out of it, search and Gemini are one thing (Gemini as Siri).
+# Settings -> Look -> Launcher: Tuna / Notch / Mac 27 sets this and the line above.
+mac27 = false
+# Mac 27: how bright the chosen row's edge is (0 - 1) and how far it runs from its corners (0.1 - 1)
+glow = 0.4
+glow_reach = 0.5
+# Mac 27: how strongly Windows' live blur shows behind the search bar, the Siri card and the results panel
+# (0 = clear, 1 = full)
+blur_bar = 0.65
+blur_card = 0.65
+blur_panel = 0.65
+# Mac 27: the glassy live blur (richer colour); false = the classic one
+glass_fx = false
+# Mac 27: how much the glass bends what is behind it at its edge, 0 - 1 (0 = off)
+glass_lens = 0.0
+# the glass edge bend on the dock too (keeps the live picture running while the dock shows)
+glass_dock = false
+# the glass's rim shows what lies just past its edge, squeezed in (Apple's way); false = what is inside it
+glass_out = false
+# the launcher's own blur: 0 = Windows' blur (as the rest of the system); else Notch-Land blurs it this much (0 - 1)
+own_blur = 0.0
+# the results' blur fades down: true all the way to a light blur, false gently
+blur_fade_strong = false
+# the glass: how wide its bending rim is (screen pixels, 8 - 160) and how deep it bends (0.3 - 4; 1 = Apple's)
+glass_band = 24.0
+glass_pull = 1.0
+# Mac 27: how big the Siri orb is (1 = 74 dips, 0.7 - 2.2) and how far down it sits from the bar (dips, -60 - 300)
+orb_size = 1.4
+orb_y = 0.0
+# Mac 27: "Ask Siri" in Explorer's right-click menu for files
+ask_siri_menu = false
+# Mac 27: how wide the search bar is, 1 - 2 (1 = the original width)
+bar_width = 1.0
+# Mac 27: the lit edge of the bar, the results and the Siri window: thickness (0.4 - 2.5), brightness
+# (0 - 2, 1 = default) and how far the light runs from each corner (0.08 - 0.45)
+lit_width = 0.95
+lit_bright = 1.0
+lit_fade = 0.26
 # How big the launcher is (0.5 = half, 1.0 = the original size)
 size = 0.8
 # Where a web search goes; what you typed is added at the end
@@ -1439,6 +1809,11 @@ stretch_len = 1.0
 # the glass dims a little when what is behind it is bright, so white text stays clear (0 - 1)
 readable = 0.4
 
+[desk]
+# Desktop widgets (Settings → Widgets). Each one is "widget|size|x|y": size s, m or l; x and y (where it
+# is on the screen) can be left out. Widgets: clock, digital, calendar, progress, weather, music, battery, cpu, memory, disk
+items = []
+
 [tabs]
 # Order of the header tabs (Settings → Tabs). Empty = default order.
 # ids: timer, stats, voice, clipboard, downloads, shelf, ports, ai, gemini, weather, control, notes, notifications, mirror
@@ -1470,6 +1845,7 @@ mod tests {
         assert_eq!(c.hotkeys.launcher_ai, d.hotkeys.launcher_ai);
         assert_eq!(c.hotkeys.launcher_run, d.hotkeys.launcher_run);
         assert_eq!(c.hotkeys.launcher_switch, d.hotkeys.launcher_switch);
+        assert_eq!(c.hotkeys.switch_swipe, d.hotkeys.switch_swipe);
         assert_eq!(c.hotkeys.window_max, d.hotkeys.window_max);
         assert_eq!(c.hotkeys.window_close, d.hotkeys.window_close);
         assert_eq!(c.hotkeys.radial, d.hotkeys.radial);

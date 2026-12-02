@@ -289,9 +289,8 @@ pub fn control_center(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], sta
 
     // round actions
     let top = r.y + 2.0 * PILL_H + PILL_GAP + 18.0;
-    let acts: [(Icon, &str, bool); 6] = [
+    let acts: [(Icon, &str, bool); 5] = [
         (Icon::Moon, "Do not disturb", dnd()),
-        (Icon::Bolt, "stats", false),
         (Icon::Grid, "shelf", false),
         (Icon::Bell, "notifications", false),
         (Icon::Settings, "settings", false),
@@ -299,14 +298,13 @@ pub fn control_center(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>], sta
     ];
     let span = r.w - CIRCLE;
     for (i, (icon, what, on)) in acts.iter().enumerate() {
-        let c = Rect::new(r.x + span * i as f32 / 5.0, top, CIRCLE, CIRCLE);
+        let c = Rect::new(r.x + span * i as f32 / 4.0, top, CIRCLE, CIRCLE);
         if circle(ui, c, *icon, *on) {
             match *what {
                 "Do not disturb" => DND.store(!dnd(), Ordering::Relaxed),
                 "reload" => ui.fx.reload_config = true,
                 page => {
                     ui.fx.open_page = Some(match page {
-                        "stats" => "stats",
                         "shelf" => "shelf",
                         "notifications" => "notifications",
                         _ => "settings",
@@ -432,18 +430,32 @@ fn slider_row(ui: &mut Ui, row: Rect, icon: Icon, name: &str, value: Option<f32>
         Some(v) => v,
         None => ui.glide(key, base),
     };
-    let grow = ui.glide(rect_key(row, "bloom-slider-h"), if hover || pressed { 1.0 } else { 0.0 });
-    let t = 10.0 + 2.0 * grow;
-    let tr = Rect::new(track.x, track.cy() - t * 0.5, track.w, t);
-    ui.p.fill_rounded(tr, t * 0.5, Color::white(0.11));
+    // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
+    let lift = ui.spring(rect_key(row, "bloom-slider-lift"), if pressed { 1.0 } else { 0.0 }, 0.22, 1.0);
     let fill = if !known {
         Color::white(0.25)
     } else if crate::ui::look_tuna() {
         crate::ui::bloom_blue()
     } else {
-        Color::white(0.97)
+        crate::modules::widgets::GLASS_BLUE
     };
-    ui.p.fill_rounded(Rect::new(tr.x, tr.y, (tr.w * shown).max(t.min(tr.w)), t), t * 0.5, fill);
+    let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
+    crate::modules::widgets::knob_show(ui.spring(
+        rect_key(row, "bloom-slider-show"),
+        if hover || pressed { 1.0 } else { 0.0 },
+        0.2,
+        1.0,
+    ));
+    crate::modules::widgets::glass_slider(
+        ui.p,
+        tr,
+        shown,
+        lift,
+        fill,
+        Color::white(0.11),
+        (26.0, 18.0),
+        crate::modules::widgets::PANEL_BEHIND,
+    );
     let pct = if known { format!("{:.0}%", shown * 100.0) } else { "--".to_string() };
     ui.p.text(
         &pct,

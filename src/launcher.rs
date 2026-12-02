@@ -45,10 +45,12 @@ use windows::UI::Composition::Compositor;
 use crate::config::{GeminiCfg, LauncherCfg};
 use crate::gfx::{Gfx, Icon, ImageData, Painter, Res, TextStyle};
 use crate::host::Host;
-use crate::procs;
 use crate::modules::weather::Brief;
+use crate::procs;
 use crate::sys::{self, clip, dragdrop};
 use crate::util::{app_dir, Color, Rect, SendHwnd};
+
+pub(crate) mod mac27;
 
 const CLASS: PCWSTR = w!("DynamicNotch.Launcher");
 const T_ANIM: usize = 1;
@@ -64,6 +66,10 @@ const T_PICK: usize = 7;
 const T_RESCAN: usize = 8;
 /// Window switcher: while Alt is held it is looked at, so letting go of it opens the chosen window.
 const T_ALT: usize = 9;
+/// The Mac 27 look: the text caret pulses.
+const T_BLINK: usize = 10;
+/// The dictionary tool: the word was left alone for a moment.
+const T_DICT: usize = 11;
 /// A background scan has finished.
 const WM_INDEX: u32 = WM_APP + 31;
 /// Gemini has sent more of the answer.
@@ -74,6 +80,14 @@ const WM_RATES: u32 = WM_APP + 33;
 const WM_PROCS: u32 = WM_APP + 34;
 /// A picture of a window (window switcher) is ready.
 const WM_PREVIEW: u32 = WM_APP + 35;
+/// The mouse was clicked on something other than the launcher (sent by the click watcher).
+const WM_OUTSIDE: u32 = WM_APP + 36;
+/// The Mac 27 look: the speech recognizer said something.
+const WM_VOICE: u32 = WM_APP + 37;
+/// The dictionary tool: a definition has arrived.
+const WM_DICT: u32 = WM_APP + 38;
+/// The Mac 27 look: more pages of the PDF in Quick Look are ready.
+const WM_PDF: u32 = WM_APP + 40;
 
 // -- layout (dips) -------------------------------------------------------------------------------------
 const PAD: f32 = 14.0;
@@ -131,6 +145,8 @@ enum Kind {
     Process,
     /// A command from the Run box's history (its `path` is the command).
     Run,
+    /// A page of Windows Settings (its `path` is the `ms-settings:` address).
+    Setting,
 }
 
 impl Kind {
@@ -149,6 +165,7 @@ impl Kind {
             Kind::Emoji => "Emoji",
             Kind::Process => "Program",
             Kind::Run => "Command",
+            Kind::Setting => "Settings",
         }
     }
     fn has_icon(self) -> bool {
@@ -254,6 +271,7 @@ fn actions(h: &Hit) -> &'static [Act] {
         Kind::Emoji => &[Act::PasteEmoji, Act::CopyEmoji],
         Kind::Process => &[Act::Kill],
         Kind::Run => &[Act::Run],
+        Kind::Setting => &[Act::Open],
     }
 }
 
@@ -308,9 +326,10 @@ enum Mode {
 impl Mode {
     /// The next mode (or the one before) when Tab (Shift+Tab) is pressed.
     fn cycle(self, back: bool) -> Mode {
-        const ORDER: [Mode; 6] = [Mode::Search, Mode::Clip, Mode::Ai, Mode::Kill, Mode::Emoji, Mode::Notes];
+        // (the clipboard has its own bar along the bottom of the screen now, see clipbar.rs)
+        const ORDER: [Mode; 5] = [Mode::Search, Mode::Ai, Mode::Kill, Mode::Emoji, Mode::Notes];
         let i = ORDER.iter().position(|m| *m == self).unwrap_or(0);
-        ORDER[(i + if back { 5 } else { 1 }) % 6]
+        ORDER[(i + if back { 4 } else { 1 }) % 5]
     }
 }
 
@@ -568,6 +587,8 @@ pub struct Launcher {
     mouse: (f32, f32),
     // animation: all of these move toward where they belong while the timer runs
     timer_on: bool,
+    /// Frames in step with the screen's refresh while something moves (made when first needed).
+    pacer: Option<crate::pacer::Pacer>,
     last_tick: Instant,
     /// Window opening (1) and closing (0).
     anim: f32,
@@ -619,6 +640,8 @@ pub struct Launcher {
     wn_slot: PrevSlot,
     wn_cancel: Arc<AtomicBool>,
     wn_tabs: u32,
+    /// The Mac 27 look (see mac27.rs).
+    sp: mac27::Spot,
 }
 
 impl Launcher {
@@ -628,6 +651,7 @@ impl Launcher {
         let res = Res::new(gfx)?;
         let apps_slot: Slot = Arc::new(Mutex::new(None));
         spawn_apps(apps_slot.clone(), SendHwnd::new(hwnd));
+        mac27::routine_clock(hwnd.0 as isize);
         Ok(Self {
             hwnd,
             host,
@@ -672,6 +696,7 @@ impl Launcher {
             high: None,
             mouse: (-1.0, -1.0),
             timer_on: false,
+            pacer: None,
             last_tick: Instant::now(),
             anim: 0.0,
             lh: 0.0,
@@ -703,6 +728,7 @@ impl Launcher {
             wn_slot: Arc::new(Mutex::new(Vec::new())),
             wn_cancel: Arc::new(AtomicBool::new(false)),
             wn_tabs: 0,
+            sp: mac27::Spot::new(),
         })
     }
 
@@ -711,6 +737,11 @@ impl Launcher {
     }
 
     /// The idle timer ran out: the app should drop the launcher.
+    /// The launcher's window (the Win+S area waits just under it).
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn wants_free(&self) -> bool {
         self.free_me
     }
@@ -733,6 +764,7 @@ impl Launcher {
     }
 
     /// The clipboard hotkey: the launcher as a history of what was copied.
+    #[allow(dead_code)]
     pub fn toggle_clip(&mut self, gfx: &Gfx, ui_scale: f32) {
         if self.open && self.mode == Mode::Clip {
             self.hide();
@@ -744,12 +776,44 @@ impl Launcher {
 
     /// The Gemini hotkey: ask one quick question.
     pub fn toggle_ai(&mut self, gfx: &Gfx, ui_scale: f32) {
+        if self.cfg.mac27 {
+            // search and Gemini are one box here: the same pill, but Enter always asks
+            mac27::set_anchor(None);
+            mac27::note_fg(self.hwnd);
+            if self.open && self.mode == Mode::Search && self.sp.ask_first {
+                self.hide();
+                return;
+            }
+            self.mode = Mode::Search;
+            self.sp.want_siri = true;
+            self.show(gfx, ui_scale, true);
+            return;
+        }
         if self.open && self.mode == Mode::Ai {
             self.hide();
         } else {
             self.mode = Mode::Ai;
             self.show(gfx, ui_scale, true);
         }
+    }
+
+    /// The Win+G hotkey: Siri opens and listens; pressed again while listening it finishes the clip.
+    pub fn toggle_voice(&mut self, gfx: &Gfx, ui_scale: f32) {
+        if !self.cfg.mac27 {
+            self.toggle_ai(gfx, ui_scale);
+            return;
+        }
+        if self.open && self.mode == Mode::Search && self.sp_voice_on() {
+            self.sp_mic_hotkey(gfx);
+            return;
+        }
+        mac27::set_anchor(None);
+        mac27::note_fg(self.hwnd);
+        self.mode = Mode::Search;
+        if !self.open {
+            self.show(gfx, ui_scale, true);
+        }
+        self.sp_mic_hotkey(gfx);
     }
 
     /// The Run hotkey: the launcher as one wide box for a command.
@@ -778,6 +842,20 @@ impl Launcher {
     fn windows_open(&mut self) {
         self.windows_close();
         self.wn = crate::switcher::list();
+        // the macOS 27 look switches between apps (like Cmd-Tab): each app once, its window in front
+        if self.cfg.mac27 {
+            let mut seen = std::collections::HashSet::new();
+            self.wn.retain(|w| {
+                let exe = w.exe.to_ascii_lowercase();
+                // apps from the Store all run in one host program: told apart by their titles
+                let key = if exe.is_empty() || exe.ends_with("applicationframehost.exe") {
+                    format!("{exe}|{}", w.title)
+                } else {
+                    exe
+                };
+                seen.insert(key)
+            });
+        }
         self.wn_sel = if self.wn.len() > 1 { 1 } else { 0 };
         self.wn_x = self.wn_target();
         self.wn_tabs = 0;
@@ -833,6 +911,13 @@ impl Launcher {
         self.draw(gfx);
     }
 
+    /// The fingers left the touchpad: open the window the switcher stopped on.
+    pub fn windows_finish(&mut self) {
+        if self.open && self.mode == Mode::Windows {
+            self.windows_commit();
+        }
+    }
+
     /// Bring the chosen window to the front and put the switcher away.
     fn windows_commit(&mut self) {
         let Some(h) = self.wn.get(self.wn_sel).map(|w| w.hwnd) else { return };
@@ -859,6 +944,9 @@ impl Launcher {
     /// The card under the pointer.
     fn window_at(&self, x: f32, y: f32) -> Option<usize> {
         let n = self.wn.len();
+        if self.cfg.mac27 {
+            return mac_slot_at(Rect::new(0.0, 0.0, W, FRAME_H), n, self.wn_sel, x, y);
+        }
         if x < -E || x > W + E {
             return None;
         }
@@ -906,6 +994,9 @@ impl Launcher {
     fn show(&mut self, gfx: &Gfx, ui_scale: f32, focus: bool) {
         // asked again while it was still fading out: the window is already there
         let again = self.visible;
+        if !again {
+            crate::haptic::tick();
+        }
         self.one_box = self.pinned.is_some();
         self.switch = None;
         self.query.clear();
@@ -919,6 +1010,7 @@ impl Launcher {
         self.mouse = (-1.0, -1.0);
         self.ai.clear();
         self.ai.q = Glide::new(Q_SIZES[0]);
+        self.sp.reset();
         self.pending = None;
         self.armed = None;
         self.run_err = false;
@@ -963,8 +1055,19 @@ impl Launcher {
             // the glass blurs with Windows' own live backdrop, always (nothing is copied, so a playing video or
             // anything else behind it keeps moving and the window stays in screenshots); with `live = false`
             // it is one picture taken now
-            self.live = self.cfg.glass && self.cfg.live;
+            self.live = true; // live blur is always on
+                              // fresh blur every time it opens (a broken one is never kept)
+            self.host.renew_glass(self.cfg.glass_fx);
+            // Windows is told again that this window shows its blur behind it
+            unsafe {
+                let on = BOOL(1);
+                let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+            }
             self.blur_img = if self.cfg.glass && !self.live { capture_blur(x, y, w, h, self.cfg.blur) } else { None };
+            // "Let Siri see your screen": what you were working on, copied before the launcher shows
+            if self.cfg.gemini.see_screen {
+                mac27::screen_snap(x + w / 2, y + h / 2);
+            }
             self.anim = 0.0;
             self.lh = 0.0;
             self.focus_t = 0.0;
@@ -983,6 +1086,9 @@ impl Launcher {
             self.flashing = false;
             if !again {
                 // a combo's flash must not take the focus from the thing that is opening
+                // the first frame is drawn before the window shows (clear at the start of the opening), so the last
+                // frame of the time before never flashes up
+                self.draw(gfx);
                 let _ = ShowWindow(self.hwnd, if focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
             }
             if focus {
@@ -995,6 +1101,9 @@ impl Launcher {
                 let _ = SetFocus(Some(self.hwnd));
             }
         }
+        if focus {
+            watch_clicks(self.hwnd);
+        }
         self.draw(gfx);
     }
 
@@ -1004,9 +1113,12 @@ impl Launcher {
             return;
         }
         self.open = false;
+        mac27::note_hidden();
         self.flashing = false;
+        unwatch_clicks();
         self.switch = None;
         self.stop_pick();
+        self.sp_voice_stop();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_ICON);
             let _ = KillTimer(Some(self.hwnd), T_FLASH);
@@ -1016,6 +1128,7 @@ impl Launcher {
 
     fn finish_hide(&mut self) {
         self.visible = false;
+        mac27::set_anchor(None);
         self.pending = None;
         self.armed = None;
         self.sampler = None;
@@ -1029,7 +1142,9 @@ impl Launcher {
             self.live = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_LIVE);
-                let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                if !crate::glasscap::running() {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                }
             }
         }
         self.sw = 1.0;
@@ -1058,8 +1173,10 @@ impl Launcher {
         self.timer_on = true;
         self.last_tick = Instant::now();
         unsafe {
-            SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+            SetTimer(Some(self.hwnd), T_ANIM, 100, None);
         }
+        let hwnd = SendHwnd::new(self.hwnd);
+        self.pacer.get_or_insert_with(|| crate::pacer::Pacer::new(hwnd)).start();
     }
 
     /// How many rows the list shows at once: all of the things to do with a match, or a page of matches.
@@ -1140,6 +1257,9 @@ impl Launcher {
 
     /// How tall the list wants to be.
     fn list_target(&self) -> f32 {
+        if self.mac27_on() {
+            return self.sp_list_target();
+        }
         let rows = self.rows_len();
         if self.list_open && rows > 0 {
             HEAD + rows.min(self.vis()) as f32 * ROW + 10.0
@@ -1156,6 +1276,7 @@ impl Launcher {
         let open_to = if self.open { 1.0 } else { 0.0 };
         let focus_to = if self.focus == Focus::Action { 1.0 } else { 0.0 };
         self.anim != open_to
+            || (self.mac27_on() && self.sp_moving())
             || (self.lh - self.list_target()).abs() > 0.3
             || self.ul < 1.0
             || self.pop_s < 1.0
@@ -1213,6 +1334,9 @@ impl Launcher {
         } else {
             logic::follow(self.sel_y, st, dt, 24.0, 0.01)
         };
+        if self.mac27_on() {
+            self.sp_tick(dt, snap);
+        }
         self.needs_anim()
     }
 
@@ -1228,9 +1352,9 @@ impl Launcher {
             }
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let scale = dx as f32 / 96.0 * ui_scale;
+            let scale = dx as f32 / 96.0 * ui_scale * mac27::mini_k();
             let work = mi.rcWork;
-            let (wpx, hpx) = ((W3 * scale).ceil() as i32, (FULL_H * scale).ceil() as i32);
+            let (wpx, hpx) = (((W3 + 2.0 * mac27::wide_extra()) * scale).ceil() as i32, (FULL_H * scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
             // the two boxes sit in the middle of the screen (a bit above the exact middle); the list drops below them
             let mid = work.top + ((work.bottom - work.top) as f32 * 0.40) as i32;
@@ -1238,6 +1362,7 @@ impl Launcher {
             if y + hpx > work.bottom - 8 {
                 y = (work.bottom - 8 - hpx).max(work.top + 8);
             }
+            let (x, y) = mac27::anchored_origin(work.left, work.right, wpx, scale).unwrap_or((x, y));
             let geom = (x, y, wpx, hpx);
             if geom != self.win_px || (scale - self.scale).abs() > 0.001 {
                 self.scale = scale;
@@ -1271,8 +1396,8 @@ impl Launcher {
         let h = ((bottom * self.scale).ceil() as i32).min(hpx);
         // the card sits in the middle of the window; with three boxes it reaches both edges
         let grown = E * wide.clamp(0.0, 1.0);
-        let l = (((E - grown) * self.scale).floor() as i32).max(0);
-        let r = (((E + W + grown) * self.scale).ceil() as i32).min(wpx);
+        let l = (((E + mac27::wide_extra() - grown) * self.scale).floor() as i32).max(0);
+        let r = (((E + mac27::wide_extra() + W + grown) * self.scale).ceil() as i32).min(wpx);
         if (h == self.region_h && l == self.region_x) || wpx == 0 {
             return;
         }
@@ -1503,6 +1628,16 @@ impl Launcher {
             });
         }
         self.scratch = pos;
+        for (title, uri) in mac27::settings_hits(&q) {
+            self.hits.push(Hit {
+                name: title.to_string(),
+                detail: "Windows Settings".into(),
+                path: uri.to_string(),
+                kind: Kind::Setting,
+                spans: Vec::new(),
+                idx: 0,
+            });
+        }
         let url = format!("{}{}", self.cfg.search_url, logic::enc(&q));
         self.hits.push(Hit {
             name: format!("Search the web for “{}”", logic::mid(&q, 40)),
@@ -1512,6 +1647,7 @@ impl Launcher {
             spans: Vec::new(),
             idx: 0,
         });
+        self.sp_group();
     }
 
     /// The Kill mode looks at the programs only while it is showing.
@@ -1654,12 +1790,21 @@ impl Launcher {
     /// The text changed: start again from the best match.
     fn changed(&mut self) {
         self.run_err = false;
+        self.sp.cat = None;
+        if self.mac27_on() && self.sp_tool_changed() {
+            return;
+        }
+        if self.mac27_siri() {
+            // typing the next question to the assistant: nothing to find
+            return;
+        }
         let before = self.cur().map(|h| (h.path.clone(), h.kind));
         self.focus = Focus::Subject;
         self.sel = 0;
         self.top = 0;
         self.act = 0;
         self.search();
+        self.sp_filter();
         if self.cur().map(|h| (h.path.clone(), h.kind)) != before {
             // a different best match: everything about it comes in again
             self.ul = 0.0;
@@ -1857,19 +2002,34 @@ impl Launcher {
             return;
         }
         self.ai.clear();
-        let key = crate::sys::dotenv::get_saved_first(crate::modules::gemini::KEY_VAR)
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-        let Some(key) = key else {
+        let provs = mac27::ai_providers(&self.cfg.gemini);
+        if provs.is_empty() {
             self.ai.state = AiState::Failed;
-            self.ai.text = "There is no Gemini key yet. Paste one in Settings \u{2192} Gemini and ask again.".into();
+            self.ai.text = mac27::NO_KEY.into();
             return;
-        };
+        }
         self.ai.state = AiState::Waiting;
         self.ai.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut sh) = self.ai.shared.lock() {
             *sh = AiShared { seq: self.ai.seq, text: String::new(), done: false, err: None };
         }
+        if provs[0].0 {
+            // Groq answers (all at once, no file tools here)
+            mac27::spawn_ai_tools(
+                self.ai.shared.clone(),
+                SendHwnd::new(self.hwnd),
+                self.ai.seq,
+                self.ai.cancel.clone(),
+                self.cfg.gemini.clone(),
+                provs,
+                question,
+                Vec::new(),
+                Vec::new(),
+                false,
+            );
+            return;
+        }
+        let key = provs[0].1.clone();
         spawn_ai(
             self.ai.shared.clone(),
             SendHwnd::new(self.hwnd),
@@ -1943,7 +2103,7 @@ impl Launcher {
     }
 
     fn query_limit(&self) -> usize {
-        if matches!(self.mode, Mode::Ai | Mode::Notes) {
+        if matches!(self.mode, Mode::Ai | Mode::Notes) || self.mac27_on() {
             400
         } else {
             200
@@ -2111,6 +2271,9 @@ impl Launcher {
             self.windows_key(gfx, vk, shift);
             return;
         }
+        if self.mac27_on() && self.sp_key(gfx, vk, ctrl) {
+            return;
+        }
         if VIRTUAL_KEY(vk) == VK_TAB {
             // the Run box is only reached with its own hotkey
             if self.mode == Mode::Run {
@@ -2181,8 +2344,7 @@ impl Launcher {
                 VK_LEFT | VK_RIGHT => {
                     if !self.hits.is_empty() && !self.query.trim().is_empty() && !self.list_open {
                         let page = self.sel & !1;
-                        let to =
-                            if VIRTUAL_KEY(vk) == VK_RIGHT { (page + 1).min(self.hits.len() - 1) } else { page };
+                        let to = if VIRTUAL_KEY(vk) == VK_RIGHT { (page + 1).min(self.hits.len() - 1) } else { page };
                         self.set_cursor(to);
                         self.draw(gfx);
                     }
@@ -2383,6 +2545,9 @@ impl Launcher {
     }
 
     fn typed(&mut self, gfx: &Gfx, c: char) {
+        if self.mac27_on() && self.sp_typed(gfx, c) {
+            return;
+        }
         if self.pick.is_some()
             || self.mode == Mode::Windows
             || c.is_control()
@@ -2400,7 +2565,7 @@ impl Launcher {
         let x = (lp.0 & 0xFFFF) as u16 as i16 as f32;
         let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
         // the card sits `E` in from the left edge of the window
-        (x / self.scale - E, y / self.scale)
+        (x / self.scale - E - mac27::wide_extra(), y / self.scale)
     }
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -2415,9 +2580,21 @@ impl Launcher {
 
     pub fn handle(&mut self, gfx: &Gfx, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
+            x if x == mac27::WM_ROUTINE => {
+                self.sp_routines_due();
+                Some(LRESULT(0))
+            }
+            WM_OUTSIDE => {
+                // a click anywhere else puts it away (the colour picker lets the pointer go anywhere)
+                if self.open && self.pick.is_none() && !self.sp.dlg_recent() {
+                    self.hide();
+                }
+                Some(LRESULT(0))
+            }
             WM_ACTIVATE => {
-                // it is a pop-up: clicking anywhere else puts it away
-                if (wp.0 & 0xFFFF) == 0 && self.open {
+                // losing the focus alone no longer closes it (a pop-up or a notification may take it for a
+                // moment); only a click does: this catches the click on a window the watcher cannot see
+                if (wp.0 & 0xFFFF) == 0 && self.open && self.pick.is_none() && !self.sp.dlg_recent() && mouse_down() {
                     self.hide();
                 }
                 Some(LRESULT(0))
@@ -2440,6 +2617,50 @@ impl Launcher {
                 if let Some(c) = ch {
                     self.typed(gfx, c);
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_DICT => {
+                self.sp_dict_go();
+                Some(LRESULT(0))
+            }
+            WM_DICT => {
+                if self.open && self.mac27_on() {
+                    self.draw(gfx);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_BLINK => {
+                if self.visible && self.mac27_on() {
+                    self.draw(gfx);
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_BLINK);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN if self.open && self.mac27_on() => {
+                self.sp_down(lp);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE if self.open && self.mac27_on() => {
+                self.sp_move(gfx, lp);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if self.open && self.mac27_on() => {
+                self.sp_click(gfx, lp);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL if self.open && self.mac27_on() && self.timer_on() => {
+                self.sp_tool_wheel(gfx, wp);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL if self.open && self.sp_grid_on() => {
+                self.sp_grid_wheel(wp);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL if self.open && self.mac27_card() => {
+                self.sp_wheel(gfx, wp);
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE if self.open => {
@@ -2515,14 +2736,9 @@ impl Launcher {
                     if f == Focus::Action && self.cur().is_none() {
                         return Some(LRESULT(0));
                     }
-                    let same = self.focus == f;
                     self.focus = f;
-                    // a second click on the same box opens or closes its list
-                    self.list_open = if same {
-                        !self.list_open && self.rows_len() > 0
-                    } else {
-                        self.list_open && self.rows_len() > 0
-                    };
+                    // clicking a box only picks it: the list opens with the Down arrow, never with a click
+                    self.list_open = self.list_open && self.rows_len() > 0;
                     self.draw(gfx);
                 }
                 Some(LRESULT(0))
@@ -2545,7 +2761,15 @@ impl Launcher {
                 }
                 Some(LRESULT(0))
             }
-            WM_TIMER if wp.0 == T_ANIM => {
+            _ if (msg == WM_TIMER && wp.0 == T_ANIM) || msg == crate::window::WM_APP_FRAME => {
+                if msg == crate::window::WM_APP_FRAME {
+                    if let Some(p) = &self.pacer {
+                        p.frame_consumed();
+                    }
+                    if !self.timer_on {
+                        return Some(LRESULT(0));
+                    }
+                }
                 let more = self.tick();
                 // the old contents have shrunk away: the next mode takes over and grows in
                 if self.switch.as_ref().is_some_and(|sw| sw.t >= 1.0) {
@@ -2560,6 +2784,9 @@ impl Launcher {
                         let _ = KillTimer(Some(self.hwnd), T_ANIM);
                     }
                     self.timer_on = false;
+                    if let Some(p) = &self.pacer {
+                        p.stop();
+                    }
                 }
                 if !self.open && self.anim <= 0.0 {
                     self.finish_hide();
@@ -2664,8 +2891,23 @@ impl Launcher {
                 }
                 Some(LRESULT(0))
             }
+            WM_VOICE => {
+                if self.open && self.mac27_on() {
+                    self.sp_voice_msg(gfx);
+                }
+                Some(LRESULT(0))
+            }
+            WM_PDF => {
+                if self.open && self.mac27_on() {
+                    self.sp_pdf_poll(gfx);
+                }
+                Some(LRESULT(0))
+            }
             WM_AI => {
-                if self.ai_poll() && self.open && self.mode == Mode::Ai {
+                if self.ai_poll() && self.open && (self.mode == Mode::Ai || self.mac27_on()) {
+                    if self.mac27_on() {
+                        self.sp_ai_update();
+                    }
                     self.draw(gfx);
                 }
                 Some(LRESULT(0))
@@ -2741,13 +2983,17 @@ impl Launcher {
             }
         }
         if self.mode == Mode::Windows {
-            for w in self.wn.iter().skip(self.wn_x as usize).take(SW_VIS + 2) {
+            for w in self.wn.iter().skip(if self.cfg.mac27 { 0 } else { self.wn_x as usize }).take(if self.cfg.mac27 {
+                24
+            } else {
+                SW_VIS + 2
+            }) {
                 if !w.exe.is_empty() {
                     want.push((w.exe.clone(), String::new()));
                 }
             }
         }
-        if self.list_open && self.focus == Focus::Subject {
+        if self.list_open && (self.focus == Focus::Subject || self.mac27_on()) {
             for h in self.hits.iter().skip(self.top).take(VIS) {
                 if h.kind.has_icon() {
                     want.push((h.path.clone(), h.name.clone()));
@@ -2782,6 +3028,12 @@ impl Launcher {
         if !self.visible || self.win_px.2 == 0 {
             return;
         }
+        if self.mac27_on() {
+            self.sp_draw(gfx);
+            return;
+        }
+        // the other looks draw their own glass: the Mac 27 pieces of blur are hidden
+        self.host.set_glass(&[]);
         if self.needs_anim() {
             self.kick();
         }
@@ -2812,7 +3064,7 @@ impl Launcher {
             let (ax, ay) = (W * 0.5, FRAME_H * 0.5);
             let map = |r: Rect| {
                 Rect::new(
-                    (E + ax + (r.x - ax) * s0) * sc,
+                    (E + mac27::wide_extra() + ax + (r.x - ax) * s0) * sc,
                     (ay + (r.y - ay) * s0) * sc,
                     r.w * s0 * sc,
                     r.h * s0 * sc,
@@ -2842,7 +3094,7 @@ impl Launcher {
             }
         };
         {
-            let mut p = Painter::new(dc, gfx, &mut self.res, sc, E * sc, 0.0);
+            let mut p = Painter::new(dc, gfx, &mut self.res, sc, (E + mac27::wide_extra()) * sc, 0.0);
             p.clear();
             p.alpha = e;
             // opening: appears where it is, fading in while growing from 95% around its middle; closing runs it backwards
@@ -2876,7 +3128,7 @@ impl Launcher {
             let glass = self.cfg.glass;
             let gl = Glass {
                 img: self.blur_img.as_ref().filter(|_| glass),
-                whole: Rect::new(-E, 0.0, self.win_px.2 as f32 / sc, self.win_px.3 as f32 / sc),
+                whole: Rect::new(-E - mac27::wide_extra(), 0.0, self.win_px.2 as f32 / sc, self.win_px.3 as f32 / sc),
                 light,
                 dark,
                 tint: self.cfg.tint,
@@ -2979,10 +3231,7 @@ impl Launcher {
                 typing: !self.query.trim().is_empty(),
                 page: [self.hits.get(self.sel & !1), self.hits.get((self.sel & !1) + 1)],
                 icons: &self.icons,
-                armed: cur
-                    .as_ref()
-                    .filter(|h| self.armed.as_deref() == Some(h.path.as_str()))
-                    .map(|h| h.name.as_str()),
+                armed: cur.as_ref().filter(|h| self.armed.as_deref() == Some(h.path.as_str())).map(|h| h.name.as_str()),
                 pop: self.pop_s,
                 pop_a: self.pop_a,
             };
@@ -3027,7 +3276,11 @@ impl Launcher {
                         scroll: self.wn_x,
                         pop: self.pop_s,
                     };
-                    draw_windows(&mut p, card, &view);
+                    if self.cfg.mac27 {
+                        draw_windows_mac(&mut p, card, &view);
+                    } else {
+                        draw_windows(&mut p, card, &view);
+                    }
                 } else if self.mode == Mode::Run {
                     // the command, centred and sized like a question to Gemini
                     let qh = text_hash(&self.query);
@@ -3170,6 +3423,7 @@ impl Drop for Launcher {
             for t in [T_ANIM, T_ICON, T_TRIM, T_FREE, T_LIVE, T_PICK, T_RESCAN, T_ALT] {
                 let _ = KillTimer(Some(self.hwnd), t);
             }
+            unwatch_clicks();
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -3605,6 +3859,56 @@ fn alt_down() -> bool {
     state as u16 & 0x8000 != 0
 }
 
+// -- click outside --------------------------------------------------------------------------------------
+
+/// The launcher window the click watcher reports to, and the watcher itself (0 = none). The watcher
+/// exists only while the launcher is open, so a closed launcher costs nothing.
+static CLICK_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static CLICK_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Tell the launcher about every mouse click that lands outside it (the click itself goes on to where it was aimed).
+fn watch_clicks(hwnd: HWND) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CLICK_HOOK.load(Relaxed) != 0 {
+        return;
+    }
+    CLICK_HWND.store(hwnd.0 as isize, Relaxed);
+    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(click_hook), None, 0) } {
+        CLICK_HOOK.store(h.0 as isize, Relaxed);
+    }
+}
+
+fn unwatch_clicks() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = CLICK_HOOK.swap(0, Relaxed);
+    CLICK_HWND.store(0, Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+        }
+    }
+}
+
+unsafe extern "system" fn click_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use std::sync::atomic::Ordering::Relaxed;
+    if code == 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        let me = CLICK_HWND.load(Relaxed);
+        if me != 0 {
+            let hwnd = HWND(me as *mut _);
+            let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+            if WindowFromPoint(info.pt) != hwnd {
+                let _ = PostMessageW(Some(hwnd), WM_OUTSIDE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// Is a mouse button held down right now?
+fn mouse_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8000 != 0)
+}
+
 /// Where card `i` of `n` sits (the row is `scroll` cards along; with fewer cards than fit they are centred).
 fn sw_rect(i: usize, n: usize, scroll: f32) -> Rect {
     let shown = n.clamp(1, SW_VIS) as f32;
@@ -3698,6 +4002,80 @@ fn draw_windows(p: &mut Painter, card: Rect, v: &WinView) {
     let note = format!("{} of {}  \u{b7}  Tab or \u{2190} \u{2192} choose  \u{b7}  Enter opens", v.sel + 1, n);
     let foot = Rect::new(card.x + 10.0, card.bottom() - 24.0, card.w - 20.0, 16.0);
     p.text(&note, foot, &TextStyle::new(10.5, white(0.45)).center());
+    p.alpha = a0;
+}
+
+/// The macOS 27 switcher: each app's slot (dips).
+const MAC_SLOT: f32 = 92.0;
+
+/// The macOS 27 switcher's row: as many slots as fit, the chosen one kept in view. Gives the first shown, how many,
+/// the row's left edge and its middle height.
+fn mac_row(card: Rect, n: usize, sel: usize) -> (usize, usize, f32, f32) {
+    let vis = (((card.w - 24.0) / MAC_SLOT).floor() as usize).max(1);
+    let shown = n.min(vis);
+    let first = if n <= vis { 0 } else { sel.saturating_sub(vis / 2).min(n - vis) };
+    (first, shown, card.cx() - shown as f32 * MAC_SLOT * 0.5, card.y + card.h * 0.44)
+}
+
+/// The app under the pointer in the macOS 27 switcher.
+fn mac_slot_at(card: Rect, n: usize, sel: usize, x: f32, y: f32) -> Option<usize> {
+    let (first, shown, x0, cy) = mac_row(card, n, sel);
+    (0..shown)
+        .find(|&k| Rect::new(x0 + k as f32 * MAC_SLOT, cy - MAC_SLOT * 0.5, MAC_SLOT, MAC_SLOT).contains(x, y))
+        .map(|k| first + k)
+}
+
+/// The window switcher in the macOS 27 look, like Cmd-Tab: one big icon for each app in a row, the chosen one on
+/// a soft rounded square with the app's name under the row.
+fn draw_windows_mac(p: &mut Painter, card: Rect, v: &WinView) {
+    let a0 = p.alpha;
+    p.alpha = a0 * (0.35 + 0.65 * logic::ease_out((v.pop * 1.6).min(1.0)));
+    let n = v.wins.len();
+    if n == 0 {
+        p.icon(Icon::Grid, Rect::centered(card.cx(), card.y + 74.0, 52.0, 52.0), white(0.62));
+        let hint = TextStyle::new(11.5, white(0.80)).semibold().center();
+        p.text("No open windows", Rect::new(card.x + 10.0, card.y + 112.0, card.w - 20.0, 20.0), &hint);
+        p.alpha = a0;
+        return;
+    }
+    let (first, shown, x0, cy) = mac_row(card, n, v.sel);
+    const ICON: f32 = 68.0;
+    for k in 0..shown {
+        let i = first + k;
+        let w = &v.wins[i];
+        let slot = Rect::new(x0 + k as f32 * MAC_SLOT, cy - MAC_SLOT * 0.5, MAC_SLOT, MAC_SLOT);
+        if i == v.sel {
+            p.fill_rounded(slot.inset(4.0), 20.0, Color::white(0.16));
+            p.stroke_rounded(slot.inset(4.5), 19.5, 1.0, Color::white(0.22));
+        }
+        let ir = Rect::centered(slot.cx(), slot.cy(), ICON, ICON);
+        match (v.icons.get(&w.exe).and_then(|o| o.as_ref()), v.prev.get(&w.hwnd)) {
+            (Some(ic), _) => p.image(ic, ir, 0.0, 1.0),
+            (None, Some(img)) => {
+                let s = (ir.w / img.width as f32).min(ir.h / img.height as f32);
+                let fit = Rect::centered(ir.cx(), ir.cy(), img.width as f32 * s, img.height as f32 * s);
+                p.image(img, fit, 10.0, 1.0);
+            }
+            (None, None) => p.icon(Icon::Grid, ir.inset(14.0), white(0.6)),
+        }
+        // a minimised app has a small dot under it
+        if w.minimized {
+            p.fill_circle(slot.cx(), slot.bottom() - 6.0, 2.0, white(0.55));
+        }
+    }
+    // more apps on either side: a faint arrow
+    let arrow = TextStyle::new(16.0, white(0.40)).center();
+    if first > 0 {
+        p.text("\u{2039}", Rect::new(card.x + 4.0, cy - 12.0, 16.0, 24.0), &arrow);
+    }
+    if first + shown < n {
+        p.text("\u{203a}", Rect::new(card.right() - 20.0, cy - 12.0, 16.0, 24.0), &arrow);
+    }
+    if let Some(w) = v.wins.get(v.sel) {
+        let name = if w.app().is_empty() { w.title.clone() } else { w.app() };
+        let st = TextStyle::new(14.0, white(0.92)).medium().center();
+        p.text(&name, Rect::new(card.x + 12.0, cy + MAC_SLOT * 0.5 + 8.0, card.w - 24.0, 22.0), &st);
+    }
     p.alpha = a0;
 }
 
@@ -3991,9 +4369,17 @@ fn gauge_color(frac: f32) -> Color {
 
 /// A gauge box: what it measures, the big number, a line of small print and a bar.
 fn draw_gauge(p: &mut Painter, r: Rect, name: &str, frac: f32, line: &str) {
-    p.text(name, Rect::new(r.x + 8.0, r.y + 16.0, r.w - 16.0, 20.0), &TextStyle::new(12.0, white(0.62)).semibold().center());
+    p.text(
+        name,
+        Rect::new(r.x + 8.0, r.y + 16.0, r.w - 16.0, 20.0),
+        &TextStyle::new(12.0, white(0.62)).semibold().center(),
+    );
     let pct = format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0);
-    p.text(&pct, Rect::new(r.x + 8.0, r.y + 46.0, r.w - 16.0, 60.0), &TextStyle::new(44.0, white(0.96)).semibold().center());
+    p.text(
+        &pct,
+        Rect::new(r.x + 8.0, r.y + 46.0, r.w - 16.0, 60.0),
+        &TextStyle::new(44.0, white(0.96)).semibold().center(),
+    );
     p.text(line, Rect::new(r.x + 8.0, r.y + 108.0, r.w - 16.0, 18.0), &TextStyle::new(11.5, white(0.62)).center());
     let track = Rect::new(r.x + 24.0, r.y + r.h - 34.0, r.w - 48.0, 8.0);
     p.fill_rounded(track, 4.0, white(0.16));
@@ -4050,8 +4436,16 @@ fn draw_kill(p: &mut Painter, b: [Rect; 3], v: &KillView, only: Option<Rect>, tr
             None => ("Kill".to_string(), "Type a program\u{2019}s name".to_string()),
         };
         let size = if v.armed.is_some() { 14.5 } else { 18.0 };
-        p.text(&head, Rect::new(r.x + 8.0, r.y + 112.0, r.w - 16.0, 24.0), &TextStyle::new(size, white(0.95)).semibold().center());
-        p.text(&small, Rect::new(r.x + 8.0, r.y + 138.0, r.w - 16.0, 18.0), &TextStyle::new(11.0, white(0.62)).center());
+        p.text(
+            &head,
+            Rect::new(r.x + 8.0, r.y + 112.0, r.w - 16.0, 24.0),
+            &TextStyle::new(size, white(0.95)).semibold().center(),
+        );
+        p.text(
+            &small,
+            Rect::new(r.x + 8.0, r.y + 138.0, r.w - 16.0, 18.0),
+            &TextStyle::new(11.0, white(0.62)).center(),
+        );
     }
     for i in 1..3 {
         if !wanted(i) {
@@ -4359,6 +4753,174 @@ fn restart_app(exe: String, path: String) {
 /// The id of a clipboard history item (`clip:<id>`).
 fn clip_id(path: &str) -> Option<u64> {
     path.strip_prefix("clip:")?.parse().ok()
+}
+
+// -- for the Alcove launcher (src/modules/alcove_launcher.rs): it lives inside the notch and uses the helpers of
+// -- this file instead of copying them --------------------------------------------------------------------
+
+/// The answer to a sum, a conversion or a time question: (answer, what it was asked).
+pub(crate) fn bridge_answer(q: &str) -> Option<(String, String)> {
+    match conv::convert(q) {
+        Some(conv::Conv::Done { result, detail }) => return Some((result, detail)),
+        Some(conv::Conv::Money { amount, from, to }) => {
+            // only when today's rates are known already (the Tuna launcher fetches them)
+            if let Some(r) = rate(&from, &to) {
+                if let conv::Conv::Done { result, detail } = conv::money(amount, &from, &to, r) {
+                    return Some((result, detail));
+                }
+            }
+            return None;
+        }
+        None => {}
+    }
+    if let Some(t) = conv::time(q, unix_secs() as i64) {
+        return Some(t);
+    }
+    logic::calc(q).map(|r| (r, q.to_string()))
+}
+
+/// The emoji that match `q`: (the emoji, its first two keywords).
+pub(crate) fn bridge_emoji(q: &str) -> Vec<(String, String)> {
+    emoji::search(q)
+        .into_iter()
+        .take(80)
+        .map(|i| {
+            let (ch, keys) = emoji::LIST[i];
+            let name: Vec<&str> = keys.split_whitespace().take(2).collect();
+            (ch.to_string(), name.join(" "))
+        })
+        .collect()
+}
+
+pub(crate) fn bridge_url(q: &str) -> Option<String> {
+    logic::as_url(q)
+}
+
+pub(crate) fn bridge_enc(q: &str) -> String {
+    logic::enc(q)
+}
+
+pub(crate) fn bridge_mid(q: &str, max: usize) -> String {
+    logic::mid(q, max)
+}
+
+/// The computer commands the typed text asks for: (place in the table, name, asks twice).
+pub(crate) fn bridge_system(q: &str) -> Vec<(usize, String, bool)> {
+    conv::system(q)
+        .into_iter()
+        .filter(|&i| i != conv::PICK_COLOR)
+        .map(|i| (i, conv::SYSTEM[i].0.to_string(), conv::SYSTEM[i].2))
+        .collect()
+}
+
+pub(crate) fn bridge_match(name: &str, q: &[u8], loose: bool, pos: &mut Vec<usize>) -> Option<i32> {
+    logic::matched(name.as_bytes(), q, loose, pos)
+}
+
+pub(crate) fn bridge_run_system(i: usize) {
+    run_system(i);
+}
+
+pub(crate) fn bridge_paste() {
+    paste_soon();
+}
+
+/// Run the program at `path` as the administrator.
+pub(crate) fn bridge_admin(path: &str) {
+    run_as_admin(path);
+}
+
+/// Quit the program at `path` and start it again.
+pub(crate) fn bridge_restart(path: &str) {
+    if let Some(exe) = exe_name(path) {
+        restart_app(exe, path.to_string());
+    }
+}
+
+/// Take the app off the computer.
+pub(crate) fn bridge_uninstall(path: &str, name: &str) {
+    uninstall_app(path, name);
+}
+
+/// Open `src` with the app `dst` (act 0), or move (1) or copy (2) it into the folder `dst`.
+pub(crate) fn bridge_target(act: u8, src: String, dst: String) {
+    std::thread::spawn(move || {
+        if act == 0 {
+            let exe = if dst.to_ascii_lowercase().ends_with(".exe") {
+                Some(dst.clone())
+            } else {
+                crate::dock::lnk_target(&dst)
+            };
+            match exe {
+                Some(exe) => {
+                    let _ = std::process::Command::new(exe).arg(&src).spawn();
+                }
+                None => sys::shell_open(&src),
+            }
+            return;
+        }
+        let from = Path::new(&src);
+        let Some(name) = from.file_name() else { return };
+        let to = Path::new(&dst).join(name);
+        if to.exists() {
+            return;
+        }
+        if act == 1 && std::fs::rename(from, &to).is_ok() {
+            return;
+        }
+        if copy_all(from, &to).is_ok() && act == 1 {
+            let _ = if from.is_dir() { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) };
+        }
+    });
+}
+
+/// Ask the program at `path` to quit (or end it at once when `force`), in the background.
+pub(crate) fn bridge_quit(path: &str, force: bool) {
+    if let Some(exe) = exe_name(path) {
+        let _ = std::thread::Builder::new().name("launcher-quit".into()).spawn(move || {
+            taskkill(&exe, force);
+        });
+    }
+}
+
+pub(crate) fn bridge_run_history() -> Vec<String> {
+    load_run_history()
+}
+
+pub(crate) fn bridge_save_run_history(list: &[String]) {
+    save_run_history(list);
+}
+
+/// The installed apps (call from a background thread).
+pub(crate) fn bridge_apps() -> Vec<(String, String)> {
+    low_priority();
+    crate::dock::installed_apps()
+}
+
+/// The files and folders in the usual places and in `extra`, as (path, is a folder). Call from a background thread.
+pub(crate) fn bridge_files(extra: &[String]) -> Vec<(String, bool)> {
+    low_priority();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        for d in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"] {
+            roots.push(Path::new(&home).join(d));
+        }
+    }
+    if let Some(od) = std::env::var_os("OneDrive") {
+        for d in ["Desktop", "Documents", "Pictures"] {
+            roots.push(Path::new(&od).join(d));
+        }
+    }
+    roots.extend(extra.iter().map(PathBuf::from));
+    let mut roots: Vec<(PathBuf, PathBuf)> =
+        roots.into_iter().filter_map(|r| std::fs::canonicalize(&r).ok().map(|c| (c, r))).collect();
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+    roots.dedup_by(|a, b| a.0 == b.0);
+    let mut out: Vec<Entry> = Vec::new();
+    for (_, r) in &roots {
+        walk(r, &mut out);
+    }
+    out.into_iter().map(|e| (e.path.to_string(), e.kind == Kind::Folder)).collect()
 }
 
 /// Press Ctrl+V a moment from now, when the window that had the focus before has it back.
@@ -6021,8 +6583,208 @@ mod logic {
     }
 
     /// The answer when `src` is a sum like `12*(3+4)` or `sqrt(2)`; a lone number is not one.
+    /// SMART_CALC: "20% of 80", "15% off 60", "80 + 20%", "80 - 20%" (and "what is …"), written as plain arithmetic
+    /// for the calculator; None when the text is none of these.
+    pub fn percent(src: &str) -> Option<String> {
+        let mut s = src.trim().to_lowercase();
+        for lead in ["what is ", "what's ", "whats "] {
+            if let Some(r) = s.strip_prefix(lead) {
+                s = r.trim().to_string();
+            }
+        }
+        let s = s.trim_end_matches('?').trim();
+        let num = |t: &str| -> Option<String> {
+            let t = t.trim();
+            (!t.is_empty() && t.parse::<f64>().is_ok()).then(|| t.to_string())
+        };
+        if let Some((a, b)) = s.split_once("% of ") {
+            return Some(format!("({})/100*({})", num(a)?, b.trim()));
+        }
+        if let Some((a, b)) = s.split_once("% off ") {
+            return Some(format!("({})*(1-({})/100)", b.trim(), num(a)?));
+        }
+        let body = s.strip_suffix('%')?;
+        let cut = body.rfind(['+', '-'])?;
+        let (lhs, rhs) = (body[..cut].trim(), num(&body[cut + 1..])?);
+        if lhs.is_empty() {
+            return None;
+        }
+        let sign = &body[cut..cut + 1];
+        Some(format!("({lhs})*(1{sign}({rhs})/100)"))
+    }
+
+    /// Days from 1970-01-01 for a date (the civil calendar, any year).
+    fn day_num(y: i64, m: u32, d: u32) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (m as i64 + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    /// The date of a day number (the other way round from `day_num`).
+    fn from_day_num(z: i64) -> (i64, u32, u32) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
+    }
+
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    const WEEKDAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+
+    fn month_of(w: &str) -> Option<u32> {
+        let w = w.trim_end_matches('.');
+        (w.len() >= 3).then(|| MONTHS.iter().position(|m| m.starts_with(w)).map(|i| i as u32 + 1)).flatten()
+    }
+
+    /// A date as people type it: "dec 25", "december 25th", "25 december", "12/25", "12/25/2027", "2027-12-25", or a
+    /// holiday (christmas, new year, halloween, valentine's day). `year` is None when it was not given.
+    fn parse_date(s: &str) -> Option<(Option<i64>, u32, u32)> {
+        let s = s.trim().trim_end_matches('?').trim();
+        let s = s.strip_prefix("the ").unwrap_or(s);
+        match s {
+            "christmas" | "xmas" | "christmas day" => return Some((None, 12, 25)),
+            "new year" | "new years" | "new year's" | "new year's day" | "new years day" => return Some((None, 1, 1)),
+            "halloween" => return Some((None, 10, 31)),
+            "valentine's day" | "valentines day" | "valentines" => return Some((None, 2, 14)),
+            _ => {}
+        }
+        let day = |t: &str| -> Option<u32> {
+            let t = t
+                .trim_end_matches(',')
+                .trim_end_matches("st")
+                .trim_end_matches("nd")
+                .trim_end_matches("rd")
+                .trim_end_matches("th");
+            t.parse::<u32>().ok().filter(|d| (1..=31).contains(d))
+        };
+        if let Some((y, rest)) = s.split_once('-') {
+            let mut it = rest.split('-');
+            let (m, d) = (it.next()?.parse::<u32>().ok()?, it.next()?.parse::<u32>().ok()?);
+            let y: i64 = y.parse().ok()?;
+            return (y > 1000 && (1..=12).contains(&m) && (1..=31).contains(&d)).then_some((Some(y), m, d));
+        }
+        if s.contains('/') {
+            let p: Vec<&str> = s.split('/').collect();
+            let (m, d) = (p.first()?.parse::<u32>().ok()?, p.get(1)?.parse::<u32>().ok()?);
+            let y = match p.get(2) {
+                Some(y) => {
+                    let y: i64 = y.parse().ok()?;
+                    Some(if y < 100 { 2000 + y } else { y })
+                }
+                None => None,
+            };
+            return ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d));
+        }
+        let w: Vec<&str> = s.split_whitespace().collect();
+        let year = |i: usize| w.get(i).and_then(|t| t.trim_end_matches(',').parse::<i64>().ok()).filter(|y| *y > 1000);
+        match w.len() {
+            2 | 3 => {
+                if let (Some(m), Some(d)) = (month_of(w[0]), day(w[1])) {
+                    return Some((year(2), m, d));
+                }
+                if let (Some(d), Some(m)) = (day(w[0]), month_of(w[1])) {
+                    return Some((year(2), m, d));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Date questions, answered from `today` (year, month, day): "days until christmas", "days since jan 1",
+    /// "100 days from now", "in 3 weeks", "2 weeks ago".
+    pub fn dates(src: &str, today: (i64, u32, u32)) -> Option<String> {
+        let s = src.trim().to_lowercase();
+        let s = s.trim_end_matches('?').trim();
+        let s = s.strip_prefix("how many ").unwrap_or(s);
+        let now = day_num(today.0, today.1, today.2);
+        let plural = |n: i64| if n == 1 { "1 day".to_string() } else { format!("{n} days") };
+        for lead in ["days until ", "days till ", "days to ", "days left until "] {
+            if let Some(rest) = s.strip_prefix(lead) {
+                let (y, m, d) = parse_date(rest)?;
+                let mut target = day_num(y.unwrap_or(today.0), m, d);
+                if y.is_none() && target < now {
+                    target = day_num(today.0 + 1, m, d);
+                }
+                let n = target - now;
+                return Some(if n >= 0 { plural(n) } else { format!("{} ago", plural(-n)) });
+            }
+        }
+        for lead in ["days since ", "days from "] {
+            if let Some(rest) = s.strip_prefix(lead) {
+                if rest.ends_with("now") || rest.ends_with("today") {
+                    break;
+                }
+                let (y, m, d) = parse_date(rest)?;
+                let mut then = day_num(y.unwrap_or(today.0), m, d);
+                if y.is_none() && then > now {
+                    then = day_num(today.0 - 1, m, d);
+                }
+                return Some(plural(now - then));
+            }
+        }
+        // "100 days from now", "3 weeks ago", "in 10 days"
+        let (s, sign) = if let Some(r) = s.strip_prefix("in ") {
+            (r.to_string(), 1)
+        } else if let Some(r) = s.strip_suffix(" from now").or_else(|| s.strip_suffix(" from today")) {
+            (r.to_string(), 1)
+        } else if let Some(r) = s.strip_suffix(" ago") {
+            (r.to_string(), -1)
+        } else {
+            return None;
+        };
+        let mut w = s.split_whitespace();
+        let n: i64 = w.next()?.parse().ok()?;
+        let per = match w.next()? {
+            "day" | "days" => 1,
+            "week" | "weeks" => 7,
+            _ => return None,
+        };
+        if w.next().is_some() || n.abs() > 100_000 {
+            return None;
+        }
+        let z = now + sign * n * per;
+        let (y, m, d) = from_day_num(z);
+        let wd = WEEKDAYS[z.rem_euclid(7) as usize];
+        let mn = MONTHS[(m - 1) as usize];
+        let mn = format!("{}{}", mn[..1].to_uppercase(), &mn[1..]);
+        Some(format!("{wd}, {mn} {d}, {y}"))
+    }
+
+    /// Today's date (year, month, day), for the date questions.
+    fn today() -> (i64, u32, u32) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        (t.wYear as i64, t.wMonth as u32, t.wDay as u32)
+    }
+
     pub fn calc(src: &str) -> Option<String> {
-        let times = times(src.trim());
+        if let Some(d) = dates(src, today()) {
+            return Some(d);
+        }
+        let pct = percent(src);
+        let times = times(pct.as_deref().unwrap_or(src).trim());
         let s = times.as_str();
         if s.len() > 120 || !s.bytes().any(|b| b.is_ascii_digit() || b == b'p' || b == b'P') {
             return None;
@@ -6394,4 +7156,30 @@ mod logic {
             assert_eq!((w, h, odd.len()), (2, 2, 16));
         }
     }
+}
+
+/// "Ask Siri" in Explorer's right-click menu for files (this user only; on Windows 11 it is under "Show more
+/// options"). Done in the background, and only when the setting changed.
+pub fn ask_siri_menu(on: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static LAST: AtomicU8 = AtomicU8::new(2);
+    if LAST.swap(on as u8, Relaxed) == on as u8 {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy().to_string();
+    let _ = std::thread::Builder::new().name("ask-siri-menu".into()).spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let key = r"HKCU\Software\Classes\*\shell\DynamicNotchAskSiri";
+        let reg = |args: &[&str]| {
+            let _ = std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).status();
+        };
+        if on {
+            reg(&["add", key, "/ve", "/d", "Ask Siri", "/f"]);
+            reg(&["add", key, "/v", "Icon", "/d", &format!("\"{exe}\",0"), "/f"]);
+            reg(&["add", &format!(r"{key}\command"), "/ve", "/d", &format!("\"{exe}\" siri-file \"%1\""), "/f"]);
+        } else {
+            reg(&["delete", key, "/f"]);
+        }
+    });
 }

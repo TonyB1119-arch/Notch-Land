@@ -11,29 +11,31 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellLinkW, ShellLink, SIGDN_FILESYSPATH};
+use std::time::Instant;
+use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK,
     DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, SetWindowRgn, HMONITOR, MONITORINFO};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::WindowsAndMessaging::*;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Instant;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellLinkW, ShellLink, SIGDN_FILESYSPATH};
+use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
 use crate::config::DockCfg;
@@ -164,7 +166,15 @@ impl Dock {
         });
         DOCK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let hook = unsafe {
-            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT)
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
         };
         let (glass_tx, glass_rx) = channel();
         Ok(Self {
@@ -228,7 +238,8 @@ impl Dock {
         self.cfg.items.retain(|s| !s.trim().is_empty());
         // the bending glass edge: a new look in Settings -> Glass (or switching it off) makes the rim again
         let tune = crate::refract::Tune::from(glass);
-        let bend = cfg.glass && cfg.refract;
+        // the old edge made from screen copies is off: the graphics card bends the glass now (see `draw`)
+        let bend = false;
         if tune != self.tune || !bend {
             self.tune = tune;
             self.glass = None;
@@ -263,7 +274,8 @@ impl Dock {
                 crate::taskbar::recover_taskbar();
             }
         }
-        let items_changed = old.items != cfg.items || old.show_running != cfg.show_running || old.hide_apps != cfg.hide_apps;
+        let items_changed =
+            old.items != cfg.items || old.show_running != cfg.show_running || old.hide_apps != cfg.hide_apps;
         if items_changed || self.items.is_empty() {
             self.pinned = cfg.items.iter().filter(|s| !s.trim().is_empty()).map(|s| parse_item(s)).collect();
             share_pins(&self.pinned);
@@ -338,7 +350,8 @@ impl Dock {
             let room = (work.right - work.left) as f32 / scale - 8.0;
             let win_w = (rest + 2.0 * pad + base * (mag - 1.0) * 2.4 + 24.0).min(room).max(120.0);
             let win_w = if self.picker { win_w.max(PICK_W + 16.0).min(room.max(PICK_W + 16.0)) } else { win_w };
-            let win_h = base * mag + 2.0 * pad + 44.0 + self.foot().max(FOOT) - FOOT + if self.picker { PICK_H + 12.0 } else { 0.0 };
+            let win_h = base * mag + 2.0 * pad + 44.0 + self.foot().max(FOOT) - FOOT
+                + if self.picker { PICK_H + 12.0 } else { 0.0 };
             let (wpx, hpx) = ((win_w * scale).ceil() as i32, (win_h * scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
             let lift = if self.cfg.auto_hide || self.cfg.melt { 0 } else { (self.cfg.bottom_margin * scale) as i32 };
@@ -399,7 +412,12 @@ impl Dock {
             let (divider, _) = self.divider_flags();
             let lay = layout(&divider, self.win_w, self.sizes().0, self.sizes().1, self.sizes().2, 0.0, 0.0);
             let bar = self.bar_rect(&lay);
-            (((bar.x - e) * s).floor() as i32, hpx - (4.0 * s).ceil() as i32, ((bar.right() + e) * s).ceil() as i32, hpx)
+            (
+                ((bar.x - e) * s).floor() as i32,
+                hpx - (4.0 * s).ceil() as i32,
+                ((bar.right() + e) * s).ceil() as i32,
+                hpx,
+            )
         } else {
             let (divider, _) = self.divider_flags();
             let lay = layout(&divider, self.win_w, self.sizes().0, self.sizes().1, self.sizes().2, 0.0, 0.0);
@@ -518,18 +536,40 @@ impl Dock {
         let (divider, _) = self.divider_flags();
         let engage = if self.drag.is_some() { 0.0 } else { self.engage };
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
-        let bar = self.bar_rect(&lay);
+        // BAR_STILL: the bar keeps its resting size and place; only the icons grow (and may reach past its ends)
+        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
         let radius = bar.h * 0.36;
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
         let op = self.cfg.opacity;
-        self.host.set_backdrop_rounded(
-            Rect::new(bar.x * sc, (bar.y + dy) * sc, bar.w * sc, (bar.h + if self.cfg.melt { radius } else { 0.0 }) * sc),
+        // (the clear look: the dock is live liquid glass like the Control Center's, its edge bending what is behind it)
+        let clear = crate::menubar::clear_glass() && self.cfg.glass;
+        let dock_glass = (
+            Rect::new(
+                bar.x * sc,
+                (bar.y + dy) * sc,
+                bar.w * sc,
+                (bar.h + if self.cfg.melt { radius } else { 0.0 }) * sc,
+            ),
             radius * sc,
-            if self.hide_t > 0.98 || !self.cfg.glass { 0.0 } else { self.cfg.blur },
+            if self.hide_t > 0.98 || !self.cfg.glass {
+                0.0
+            } else if clear {
+                1.0
+            } else {
+                self.cfg.blur
+            },
         );
-        let hover =
-            if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() { hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my) } else { None };
+        // the bar is a piece of glass like the menus': Windows' live blur, bent at its edge by the graphics card
+        self.host.set_backdrop_rounded(Rect::new(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
+        self.host.set_glass_styles(if clear { &[8u8][..] } else { &[][..] });
+        self.host.set_glass_bend(if clear || crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
+        self.host.set_glass(&[dock_glass]);
+        let hover = if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() {
+            hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my)
+        } else {
+            None
+        };
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(e) => {
@@ -547,7 +587,10 @@ impl Dock {
                 // liquid glass off: a plain solid bar
                 p.fill_rounded(bar, radius, Color::rgba(0.06, 0.06, 0.08, 0.94));
             }
-            if self.cfg.glass {
+            if clear {
+                // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
+                crate::menubar::glass_skin(&p, bar, radius);
+            } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
                 let wash = ((op - 0.1) / 0.9).clamp(0.0, 1.0) * 0.9;
@@ -569,13 +612,18 @@ impl Dock {
             }
             // the white rim: thickness and brightness come from the settings
             let rw = self.cfg.rim_width;
-            if self.cfg.glass && rw > 0.05 && self.cfg.rim_bright > 0.005 {
+            if self.cfg.glass && !clear && rw > 0.05 && self.cfg.rim_bright > 0.005 {
                 if self.cfg.melt {
                     if let Some(g) = melt_ring(&p, bar, radius, ear, rw) {
                         p.fill_geometry(&g, Color::white(self.cfg.rim_bright));
                     }
                 } else {
-                    p.stroke_rounded(bar.inset(rw * 0.5), (radius - rw * 0.5).max(0.0), rw, Color::white(self.cfg.rim_bright));
+                    p.stroke_rounded(
+                        bar.inset(rw * 0.5),
+                        (radius - rw * 0.5).max(0.0),
+                        rw,
+                        Color::white(self.cfg.rim_bright),
+                    );
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -588,14 +636,31 @@ impl Dock {
                 let it = &self.items[i];
                 // a press squeezes the icon a little
                 let dragged = self.drag == Some(i);
-                let sq = if dragged { 1.06 } else if self.pressed == Some(i) { 0.9 } else { 1.0 };
+                let sq = if dragged {
+                    1.06
+                } else if self.pressed == Some(i) {
+                    0.9
+                } else {
+                    1.0
+                };
                 let s = wd * sq;
                 let mut r = Rect::new(x + (wd - s) * 0.5, icon_bottom - s, s, s);
+                r.y -= bounce_lift(&it.key, it.hwnd != 0) * base * 0.55;
+                SPOTS.with(|m| {
+                    m.borrow_mut()
+                        .insert(it.path.to_lowercase(), (r.cx() * self.scale, r.cy() * self.scale, r.w * self.scale));
+                });
                 if dragged {
                     // follows the pointer, a little lifted
                     r = Rect::new(self.drag_x - s * 0.5, icon_bottom - s - 8.0, s, s);
                 }
                 match self.icons.get(&it.key).and_then(|o| o.as_ref()) {
+                    // (glass icons: every icon as a tile of thick glass, the clear ones too)
+                    Some(img) if self.cfg.glass_icons && self.cfg.clear_icons => {
+                        p.image(&glass_icon(&clear_icon(img), self.cfg.tinted_icons), r, 0.0, 1.0)
+                    }
+                    Some(img) if self.cfg.glass_icons => p.image(&glass_icon(img, self.cfg.tinted_icons), r, 0.0, 1.0),
+                    Some(img) if self.cfg.clear_icons => p.image(&clear_icon(img), r, 0.0, 1.0),
                     Some(img) => p.image(img, r, 0.0, 1.0),
                     None => {
                         p.fill_rounded(r, s * 0.24, Color::white(0.16));
@@ -634,7 +699,11 @@ impl Dock {
                 p.text("Done", done, &TextStyle::new(12.0, Color::white(0.95)).semibold().center());
                 let vis = ((PICK_H - 56.0) / PICK_ROW) as usize;
                 if self.apps.is_empty() {
-                    p.text("No apps found", Rect::new(pw.x, pw.y + 60.0, pw.w, 30.0), &TextStyle::new(11.0, Color::white(0.45)).center());
+                    p.text(
+                        "No apps found",
+                        Rect::new(pw.x, pw.y + 60.0, pw.w, 30.0),
+                        &TextStyle::new(11.0, Color::white(0.45)).center(),
+                    );
                 }
                 let name_st = TextStyle::new(13.0, Color::white(0.92));
                 let pill_st = TextStyle::new(11.5, Color::white(0.9)).semibold().center();
@@ -650,9 +719,10 @@ impl Dock {
                         None => p.fill_rounded(ir, 7.0, Color::white(0.14)),
                     }
                     p.text(&it.label, Rect::new(row.x + 46.0, row.y, row.w - 46.0 - 80.0, row.h), &name_st);
-                    let on = self.pinned.iter().any(|q| {
-                        q.label.eq_ignore_ascii_case(&it.label) || q.path.eq_ignore_ascii_case(&it.path)
-                    });
+                    let on = self
+                        .pinned
+                        .iter()
+                        .any(|q| q.label.eq_ignore_ascii_case(&it.label) || q.path.eq_ignore_ascii_case(&it.path));
                     let pill = Rect::new(row.right() - 72.0, row.y + (row.h - 24.0) * 0.5, 64.0, 24.0);
                     if on {
                         p.fill_rounded(pill, 12.0, Color::white(0.92));
@@ -967,8 +1037,7 @@ impl Dock {
             !(p.label.eq_ignore_ascii_case(&name) || p.path.eq_ignore_ascii_case(&path))
         });
         if items.len() == before {
-            let target =
-                resolve_lnk(&path).filter(|t| t.to_ascii_lowercase().ends_with(".exe")).unwrap_or(path);
+            let target = resolve_lnk(&path).filter(|t| t.to_ascii_lowercase().ends_with(".exe")).unwrap_or(path);
             items.push(format!("{name}|{target}"));
         }
         self.cfg.items = items;
@@ -1035,7 +1104,9 @@ impl Dock {
         let (divider, _) = self.divider_flags();
         let engage = if self.drag.is_some() { 0.0 } else { self.engage };
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
-        let bar = self.bar_rect(&lay);
+        // the glass edge is made for the resting bar (it never changes size now)
+        let _ = &lay;
+        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
         let sc = self.scale;
         let (wx, wy) = ((bar.x * sc).round() as i32, (bar.y * sc).round() as i32);
         let (bw, bh) = ((bar.w * sc).round() as i32, (bar.h * sc).round() as i32);
@@ -1114,7 +1185,7 @@ impl Dock {
             self.engage = self.engage_to;
         }
         self.draw(gfx);
-        if self.mx == self.mx_to && self.engage == self.engage_to && self.hide_t == self.hide_to {
+        if self.mx == self.mx_to && self.engage == self.engage_to && self.hide_t == self.hide_to && !bouncing() {
             self.anim_on = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_ANIM);
@@ -1132,13 +1203,19 @@ impl Dock {
     fn activate(&mut self, i: usize) {
         let Some(it) = self.items.get(i) else { return };
         if it.hwnd != 0 {
-            sys::activate_window(it.hwnd);
+            // a minimized window pours back out of its icon (the genie effect), any other comes to the front
+            if !crate::genie::restore(it.hwnd) {
+                sys::activate_window(it.hwnd);
+            }
         } else {
             sys::shell_open(&it.path);
+            // the icon hops until the app's window is there (as on a Mac)
+            bounce_start(&it.key);
             // look again soon, the new window should show its dot
             unsafe {
                 SetTimer(Some(self.hwnd), T_SCAN, 1000, None);
             }
+            self.start_anim();
         }
     }
 }
@@ -1163,6 +1240,78 @@ impl Drop for Dock {
 }
 
 // -- layout --------------------------------------------------------------------------------------------
+
+thread_local! {
+    /// BOUNCE: the icon that hops while its app starts: its key, when the hopping began, and the hop after which it
+    /// stops (set once the app's window is there).
+    static BOUNCE: std::cell::RefCell<Option<(String, Instant, Option<u32>)>> = const { std::cell::RefCell::new(None) };
+}
+thread_local! {
+    /// Where each app's icon was drawn last (its path, lowercase): the middle (window pixels) and the size, for the
+    /// genie effect to pour a window into.
+    static SPOTS: std::cell::RefCell<HashMap<String, (f32, f32, f32)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Where the icon of the app with this exe is on the screen: its middle (pixels) and its size; None when the dock
+/// does not show it.
+pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
+    if exe.is_empty() {
+        return None;
+    }
+    let exe = exe.to_lowercase();
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string();
+    let (x, y, s) = SPOTS.with(|m| {
+        let m = m.borrow();
+        m.get(&exe)
+            .copied()
+            .or_else(|| m.iter().find(|(k, _)| k.rsplit(['\\', '/']).next() == Some(name.as_str())).map(|(_, v)| *v))
+    })?;
+    let h = DOCK_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let mut wr = windows::Win32::Foundation::RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(h as *mut _), &mut wr) }.ok()?;
+    Some((wr.left as f32 + x, wr.top as f32 + y, s))
+}
+
+/// One hop, in seconds, and the longest an icon hops for an app that never shows a window.
+const HOP: f32 = 0.62;
+const HOP_MAX: f32 = 8.0;
+
+fn bounce_start(key: &str) {
+    BOUNCE.with(|b| *b.borrow_mut() = Some((key.to_string(), Instant::now(), None)));
+}
+
+fn bouncing() -> bool {
+    BOUNCE.with(|b| b.borrow().is_some())
+}
+
+/// How high the icon with `key` is lifted right now (0 - 1 of a hop); the hopping ends once the app's window is there
+/// and the hop in the air has landed.
+fn bounce_lift(key: &str, has_window: bool) -> f32 {
+    BOUNCE.with(|b| {
+        let mut b = b.borrow_mut();
+        let (done, lift) = match b.as_mut() {
+            Some((k, t0, stop)) if k.as_str() == key => {
+                let t = t0.elapsed().as_secs_f32();
+                let n = (t / HOP) as u32;
+                if has_window && stop.is_none() {
+                    *stop = Some(n + 1);
+                }
+                let p = (t / HOP).fract();
+                // up quickly, a soft stop at the top, down again: a parabola
+                (stop.is_some_and(|s| n >= s) || t > HOP_MAX, 4.0 * p * (1.0 - p))
+            }
+            _ => return 0.0,
+        };
+        if done {
+            *b = None;
+            return 0.0;
+        }
+        lift
+    })
+}
 
 /// Where each cell of the dock sits for a pointer at `mx` (x in dips inside the window).
 /// `divider[k]` marks a thin separator; icons grow in a bell curve around the pointer (`engage`
@@ -1226,7 +1375,15 @@ fn parse_item(s: &str) -> Item {
     let path = expand_env(path);
     let exe = if path.to_ascii_lowercase().ends_with(".exe") { path.clone() } else { String::new() };
     let label = if label.is_empty() { nice_name(&path) } else { label.to_string() };
-    with_key(Item { label, path, exe, png: (!png.is_empty()).then(|| png.to_string()), pinned: true, hwnd: 0, key: String::new() })
+    with_key(Item {
+        label,
+        path,
+        exe,
+        png: (!png.is_empty()).then(|| png.to_string()),
+        pinned: true,
+        hwnd: 0,
+        key: String::new(),
+    })
 }
 
 fn with_key(mut it: Item) -> Item {
@@ -1277,6 +1434,190 @@ fn icon_key(it: &Item) -> String {
     format!("{}|{}|{}", it.path.to_ascii_lowercase(), it.label.to_ascii_lowercase(), it.png.as_deref().unwrap_or(""))
 }
 
+thread_local! {
+    /// The clear-glass look of each icon, made once (by the icon's picture).
+    static CLEAR: std::cell::RefCell<HashMap<u64, ImageData>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A dock icon as clear glass (Settings → Dock → "Clear icons"): the picture turned into frosted white, brighter where
+/// the icon is light, so its shape and its symbol show through the glass as macOS 26's clear icons do.
+pub(crate) fn clear_icon(img: &ImageData) -> ImageData {
+    CLEAR.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(i) = c.get(&img.id) {
+            return i.clone();
+        }
+        let mut px = Vec::with_capacity(img.pixels.len());
+        for q in img.pixels.chunks_exact(4) {
+            let a = q[3] as f32 / 255.0;
+            if a <= 0.0 {
+                px.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let (b, g, r) = (q[0] as f32 / 255.0 / a, q[1] as f32 / 255.0 / a, q[2] as f32 / 255.0 / a);
+            let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+            let v = (a * (0.28 + 0.62 * lum) * 255.0).round().clamp(0.0, 255.0) as u8;
+            px.extend_from_slice(&[v, v, v, v]);
+        }
+        let out = ImageData::from_pbgra(img.width, img.height, px);
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert(img.id, out.clone());
+        out
+    })
+}
+
+thread_local! {
+    /// The glass look of each icon, made once (by the icon's picture).
+    static GLASSY: std::cell::RefCell<HashMap<u64, ImageData>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A dock icon as a tile of thick glass (Settings → "Dock: glass icons"): a dark glass body, the picture bent at the rim like
+/// through a lens (stretched into it, a little smeared, with a colour fringe), and flares of light at the top right and the
+/// bottom left. Made once per picture.
+pub(crate) fn glass_icon(img: &ImageData, tinted: bool) -> ImageData {
+    GLASSY.with(|c| {
+        let mut c = c.borrow_mut();
+        // (each picture, plain or tinted)
+        let key = img.id.wrapping_mul(2) + u64::from(tinted);
+        if let Some(i) = c.get(&key) {
+            return i.clone();
+        }
+        let out = make_glass_icon(img, tinted);
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert(key, out.clone());
+        out
+    })
+}
+
+/// A colour of the rainbow (hue 0 - 1), a little pale (`sat`).
+fn rainbow(h: f32, sat: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [1.0 - sat + sat * r, 1.0 - sat + sat * g, 1.0 - sat + sat * b]
+}
+
+fn make_glass_icon(img: &ImageData, tinted: bool) -> ImageData {
+    let (sw, sh) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let src = &img.pixels;
+    if src.len() < sw * sh * 4 {
+        return img.clone();
+    }
+    let n = sw.max(sh).clamp(128, 256);
+    let nf = n as f32;
+    // a picture that fills its square keeps its size; a shape on its own sits a little smaller on the glass
+    let solid = src.chunks_exact(4).filter(|q| q[3] > 128).count() as f32 / (sw * sh) as f32;
+    let fill = if solid > 0.8 { 1.0 } else { 0.84 };
+    // the picture at (u, v) (0 - 1 across the tile), premultiplied BGRA 0 - 1, over the dark glass body
+    let sample = |u: f32, v: f32| -> [f32; 4] {
+        let fu = (u - 0.5) / fill + 0.5;
+        let fv = (v - 0.5) / fill + 0.5;
+        let mut px = [0.0f32; 4];
+        if (0.0..=1.0).contains(&fu) && (0.0..=1.0).contains(&fv) {
+            let x = (fu * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let y = (fv * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let (x0, y0) = (x as usize, y as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            for (k, o) in px.iter_mut().enumerate() {
+                let at = |xx: usize, yy: usize| src[(yy * sw + xx) * 4 + k] as f32 / 255.0;
+                let a = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+                let b = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+                *o = a * (1.0 - ty) + b * ty;
+            }
+        }
+        // (tinted: the symbol in light grey)
+        if tinted {
+            let lum = 0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2];
+            // (mid tones stay dark grey, only the bright parts turn light grey)
+            let lv = ((lum / px[3].max(1e-4) - 0.35) / 0.5).clamp(0.0, 1.0);
+            let g = ((0.20 + 0.72 * lv * lv * (3.0 - 2.0 * lv)) * px[3]).min(px[3]);
+            px = [g, g, g, px[3]];
+        }
+        // the body: dark glass (grey when tinted), a little lighter at the top
+        let ba = if tinted { 0.86 } else { 0.90 };
+        let shade = if tinted { 0.17 } else { 0.05 } + 0.07 * (1.0 - v.clamp(0.0, 1.0));
+        let body = [shade * 1.1 * ba, shade * ba, shade * 0.92 * ba, ba];
+        let k = 1.0 - px[3];
+        [px[0] + body[0] * k, px[1] + body[1] * k, px[2] + body[2] * k, px[3] + body[3] * k]
+    };
+    let (e, band, fr) = (5.0f32, 0.17f32, 0.12f32);
+    let half = 0.5 - 1.5 / nf;
+    let l = std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![0u8; n * n * 4];
+    for j in 0..n {
+        for i in 0..n {
+            let x = (i as f32 + 0.5) / nf - 0.5;
+            let y = (j as f32 + 0.5) / nf - 0.5;
+            // a squircle: how far inside its edge, and the way out of it
+            let (ax, ay) = (x.abs().max(1e-6), y.abs().max(1e-6));
+            let rn = (ax.powf(e) + ay.powf(e)).powf(1.0 / e);
+            let d = half - rn;
+            let cover = (d * nf + 0.5).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let (gx, gy) = (x.signum() * ax.powf(e - 1.0), y.signum() * ay.powf(e - 1.0));
+            let gl = (gx * gx + gy * gy).sqrt().max(1e-6);
+            let (nx, ny) = (gx / gl, gy / gl);
+            // the rim bends: what lies further in is drawn out to the edge, red a little less and blue a little more
+            let t = (1.0 - d / band).clamp(0.0, 1.0);
+            let s = band * 1.25 * t * t;
+            let mut c = [0.0f32; 4];
+            if t <= 0.0 {
+                c = sample(x + 0.5, y + 0.5);
+            } else {
+                for (ch, k) in [(2usize, 1.0 - fr), (1, 1.0), (0, 1.0 + fr)] {
+                    let mut acc = [0.0f32; 4];
+                    // (a smear along the bend, as through thick glass)
+                    for m in [0.9f32, 1.0, 1.1] {
+                        let q = sample(x + 0.5 - nx * s * k * m, y + 0.5 - ny * s * k * m);
+                        for (a, b) in acc.iter_mut().zip(q) {
+                            *a += b / 3.0;
+                        }
+                    }
+                    c[ch] = acc[ch];
+                    if ch == 1 {
+                        c[3] = acc[3];
+                    }
+                }
+            }
+            // the light: flares at the top right and the bottom left, blue inside turning orange at the edge, white in the
+            // middle of the line; and a faint line all round the very edge
+            let f = ((nx - ny) * l).max(0.0).powi(3) + ((ny - nx) * l).max(0.0).powi(3) * 0.85;
+            let prof = (-((t - 0.76) / 0.20).powi(2)).exp();
+            let hue = 0.62 - 0.62 * ((t - 0.5) / 0.5).clamp(0.0, 1.0);
+            let col = rainbow(hue, 0.9);
+            let white = ((prof - 0.80) / 0.20).clamp(0.0, 1.0);
+            // (tinted: softer flares)
+            let fa = (f * prof * if tinted { 0.8 } else { 1.7 }).clamp(0.0, 1.0);
+            let edge = (1.0 - d * nf / 1.6).clamp(0.0, 1.0) * 0.30 + 0.10 * (-((t - 0.93) / 0.05).powi(2)).exp();
+            let a = c[3];
+            // (BGRA: blue 0, green 1, red 2)
+            for (ch, hc) in [(2usize, col[0]), (1, col[1]), (0, col[2])] {
+                let lit = hc * (1.0 - white) + white;
+                c[ch] = (c[ch] * (1.0 - fa * 0.5) + (fa * lit + edge) * a).min(a);
+            }
+            let o = (j * n + i) * 4;
+            for k in 0..4 {
+                out[o + k] = (c[k] * cover * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    ImageData::from_pbgra(n as u32, n as u32, out)
+}
+
 /// A .png from the dock-icons folder if there is one, else the icon the shell shows for the file.
 fn load_icon(it: &Item, dir: &Path) -> Option<ImageData> {
     load_icon_named(it, dir, &[])
@@ -1301,7 +1642,30 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
             }
         }
     }
-    dragdrop::thumbnail(&it.path, 128)
+    // (no picture of its own: the shell's icon, remembered as plain, so the launcher can show it as clear glass)
+    let img = dragdrop::thumbnail(&it.path, 128);
+    if let Some(i) = &img {
+        mark_plain(i.id);
+    }
+    img
+}
+
+/// The pictures that are only the shell's icon (no picture of the app's own in the dock-icons folder), by id.
+static PLAIN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// The picture `id` is only Windows' icon for the app (the launcher shows those as clear glass).
+pub fn is_plain_icon(id: u64) -> bool {
+    PLAIN.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&id))).unwrap_or(false)
+}
+
+fn mark_plain(id: u64) {
+    if let Ok(mut g) = PLAIN.lock() {
+        let s = g.get_or_insert_with(std::collections::HashSet::new);
+        if s.len() > 4000 {
+            s.clear();
+        }
+        s.insert(id);
+    }
 }
 
 /// The pinned items as (path, label, icon file), lower case paths, for the launcher; and a counter that
@@ -1382,7 +1746,13 @@ pub fn icon_for(label: &str, path: &str) -> Option<ImageData> {
 /// The white rim of the melted dock as one filled outline: round top corners, straight sides and
 /// concave feet that flare out and end flat on the screen edge (the notch's shape, upside down).
 /// The outline continues below the window, so no line shows along the screen edge.
-fn melt_ring(p: &Painter, bar: Rect, r: f32, e: f32, w: f32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry> {
+fn melt_ring(
+    p: &Painter,
+    bar: Rect,
+    r: f32,
+    e: f32,
+    w: f32,
+) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry> {
     let (x0, x1, t, b) = (bar.x, bar.right(), bar.y, bar.bottom());
     let h = w * 0.5;
     let e = e.min(bar.h * 0.5).max(h + 0.5);
@@ -1410,7 +1780,7 @@ fn melt_ring(p: &Painter, bar: Rect, r: f32, e: f32, w: f32) -> Option<windows::
 
 // -- open windows -------------------------------------------------------------------------------------
 
-/// The apps with a normal window right now: (exe path, one of its windows), topmost first.
+// The apps with a normal window right now: (exe path, one of its windows), topmost first.
 thread_local! {
     /// pid -> exe path, kept between scans so each pass doesn't reopen every process.
     static EXE_CACHE: std::cell::RefCell<HashMap<u32, String>> = std::cell::RefCell::new(HashMap::new());
@@ -1443,7 +1813,10 @@ fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
             continue;
         }
         let file = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-        if SKIP_EXE.contains(&file.as_str()) || hide.iter().any(|h| h.trim().eq_ignore_ascii_case(&file)) || out.iter().any(|o| o.0.eq_ignore_ascii_case(&path)) {
+        if SKIP_EXE.contains(&file.as_str())
+            || hide.iter().any(|h| h.trim().eq_ignore_ascii_case(&file))
+            || out.iter().any(|o| o.0.eq_ignore_ascii_case(&path))
+        {
             continue;
         }
         out.push((path, h));
@@ -1643,7 +2016,10 @@ fn scan_start_menu() -> Vec<Item> {
         }
     }
     let mut found: Vec<(String, String)> = Vec::new();
-    for (var, tail) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
+    for (var, tail) in [
+        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+    ] {
         if let Ok(base) = std::env::var(var) {
             walk(&Path::new(&base).join(tail), 0, &mut found);
         }
@@ -1656,7 +2032,15 @@ fn scan_start_menu() -> Vec<Item> {
     found
         .into_iter()
         .map(|(name, path)| {
-            with_key(Item { label: name, path, exe: String::new(), png: None, pinned: false, hwnd: 0, key: String::new() })
+            with_key(Item {
+                label: name,
+                path,
+                exe: String::new(),
+                png: None,
+                pinned: false,
+                hwnd: 0,
+                key: String::new(),
+            })
         })
         .collect()
 }
@@ -1673,7 +2057,11 @@ fn context_menu(hwnd: HWND, lp: LPARAM) {
     let cmd = unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         if let Some((label, _, pinned)) = &target {
-            let t = wstr(&if *pinned { format!("Remove {label} from the dock") } else { format!("Keep {label} in the dock") });
+            let t = wstr(&if *pinned {
+                format!("Remove {label} from the dock")
+            } else {
+                format!("Keep {label} in the dock")
+            });
             let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(t.as_ptr()));
             let ci = wstr("Change icon…");
             let di = wstr("Use the default icon");
@@ -1686,7 +2074,14 @@ fn context_menu(hwnd: HWND, lp: LPARAM) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let c = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0, pt.x, pt.y, hwnd, None);
+        let c = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         c.0

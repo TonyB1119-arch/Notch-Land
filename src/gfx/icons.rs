@@ -66,16 +66,49 @@ pub enum Icon {
     Grid,
     Cpu,
     Ram,
+    CapsLock,
+}
+
+/// Caps lock: an outlined arrow over a bar, thin round strokes.
+pub fn caps_lock(p: &mut Painter, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    let pen = Pen { p, x: b.x, y: b.y, u: s / 24.0, w: (s * 0.075).max(1.2), c };
+    pen.rpoly(
+        &[(12.0, 3.2), (20.6, 12.0), (15.8, 12.0), (15.8, 16.4), (8.2, 16.4), (8.2, 12.0), (3.4, 12.0)],
+        true,
+        1.7,
+    );
+    pen.rr(8.2, 19.0, 7.6, 3.0, 1.5);
+}
+
+/// The soft, round-stroked drawing of an icon (false when it has none): used by the popups.
+pub fn rounded(p: &mut Painter, icon: Icon, r: Rect, c: Color) -> bool {
+    outline(p, icon, r, c)
 }
 
 /// Every icon is a glyph from the Phosphor set (see `pack.rs`), filled from cached geometry.
 pub fn draw(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
+    if icon == Icon::CapsLock {
+        caps_lock(p, r, c);
+        return;
+    }
     // monochrome: a coloured icon is drawn white (greys, whites and dark ink stay as they are)
     let c = if crate::ui::mono_icons() && c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) > 0.12 {
         Color::white(c.a)
     } else {
         c
     };
+    draw_keep(p, icon, r, c);
+}
+
+/// An icon in exactly the colour given, also in the monochrome look (for a symbol whose colour means something, like
+/// the blue Wi-Fi on its white circle).
+pub fn draw_keep(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
+    if icon == Icon::CapsLock {
+        caps_lock(p, r, c);
+        return;
+    }
     // the Phosphor glyphs fill more of their box than the old hand-drawn set did
     let s = r.w.min(r.h) * 0.94;
     let b = r.center_square(s);

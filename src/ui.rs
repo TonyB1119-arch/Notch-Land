@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::bus::Bus;
 use crate::config::Config;
-use crate::gfx::{Icon, ImageData, Painter, TextStyle};
+use crate::gfx::{Align, Icon, ImageData, Painter, TextStyle};
 use crate::modules::Effects;
 use crate::util::{palette, Color, Rect};
 
@@ -64,6 +64,8 @@ thread_local! {
     static GLIDE: RefCell<HashMap<u64, (f32, Instant)>> = RefCell::new(HashMap::new());
     /// Flip clock digits: slot → (digit shown, previous digit, when it changed, last drawn).
     static FLIP: RefCell<HashMap<u32, (u8, u8, Instant, Instant)>> = RefCell::new(HashMap::new());
+    /// Rolling numbers (see `Ui::roll_number`): key → (shown, previous, when it changed, last drawn).
+    static ROLL: RefCell<HashMap<u64, (String, String, Instant, Instant, Vec<Instant>)>> = RefCell::new(HashMap::new());
     /// Presses that are glowing from within (see `Ui::glow`): a handful at most, empty when idle.
     static GLOWS: RefCell<Vec<Glow>> = const { RefCell::new(Vec::new()) };
 }
@@ -124,9 +126,24 @@ fn long_ago(now: Instant) -> Instant {
 const FLIP_SECS: f32 = 0.6;
 
 /// How long one rolling digit takes (seconds).
-const ROLL_SECS: f32 = 0.55;
+const ROLL_SECS: f32 = 0.34;
+/// How long a rolling readout (volume, brightness, battery) takes to change its digits.
+const NUM_ROLL_SECS: f32 = 0.22;
+/// A rolling readout stays small and grey this long after its last change ...
+const NUM_HOLD: f32 = 0.12;
+/// ... then takes this long to grow back to full size and white.
+const NUM_BACK: f32 = 0.16;
+/// How big a changing digit is next to a resting one.
+const NUM_SMALL: f32 = 0.86;
+/// How bright a changing digit is (it keeps its white, only fainter).
+const NUM_DIM: f32 = 0.5;
 
 const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+thread_local! {
+    /// Springs (see `Ui::spring`): key -> (value, velocity, last touched).
+    static SPRING: RefCell<HashMap<u64, (f32, f32, Instant)>> = RefCell::new(HashMap::new());
+}
 
 /// How quickly gauges and numbers settle on a new value (seconds).
 const GLIDE_TAU: f32 = 0.16;
@@ -202,6 +219,17 @@ pub fn set_mono_icons(on: bool) {
 
 pub fn mono_icons() -> bool {
     MONO_ICONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Dynamic Island mode (`[appearance] island`): the body floats and has no ears.
+static ISLAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_island(on: bool) {
+    ISLAND.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn island() -> bool {
+    ISLAND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The accent of the Bloom look (iOS blue).
@@ -488,6 +516,14 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Eases a value towards `target` instead of jumping: call it every frame
     /// with the same key and show the result. Keeps frames coming until it has
     /// arrived, then costs nothing.
+    /// Put a glide straight at `value` (a slider that was dragged there: it glides on from where it was let go).
+    pub fn glide_set(&mut self, key: u64, value: f32) {
+        let now = self.now;
+        GLIDE.with(|m| {
+            m.borrow_mut().insert(key, (value, now));
+        });
+    }
+
     pub fn glide(&mut self, key: u64, target: f32) -> f32 {
         let now = self.now;
         let (v, moving) = GLIDE.with(|m| {
@@ -510,6 +546,45 @@ impl<'p, 'a> Ui<'p, 'a> {
             self.fx.animate = true;
         }
         v
+    }
+
+    /// Like `glide`, but a spring: it can run a little past its target and settle back (`damping` 1.0 =
+    /// no overshoot, lower = bouncier; `response` is the rough period in seconds). Costs nothing at rest.
+    pub fn spring(&mut self, key: u64, target: f32, response: f32, damping: f32) -> f32 {
+        let now = self.now;
+        let w = std::f32::consts::TAU / response.max(0.05);
+        let (v, moving) = SPRING.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() > 256 {
+                m.retain(|_, e| now.saturating_duration_since(e.2).as_secs() < 10);
+            }
+            let e = m.entry(key).or_insert((target, 0.0, now));
+            let dt = now.saturating_duration_since(e.2).as_secs_f32().min(0.05);
+            e.2 = now;
+            let n = ((dt / 0.004).ceil() as usize).max(1);
+            let h = dt / n as f32;
+            for _ in 0..n {
+                let a = w * w * (target - e.0) - 2.0 * damping * w * e.1;
+                e.1 += a * h;
+                e.0 += e.1 * h;
+            }
+            let moving = (target - e.0).abs() > 0.002 || e.1.abs() > 0.02;
+            if !moving {
+                e.0 = target;
+                e.1 = 0.0;
+            }
+            (e.0, moving)
+        });
+        if moving {
+            self.fx.animate = true;
+        }
+        v
+    }
+
+    /// A spring with the strength chosen in Settings (Page spring); at 0 it settles without overshoot.
+    pub fn page_spring(&mut self, key: u64, target: f32) -> f32 {
+        let d = 1.0; // widgets glide into place; only the notch body springs (Settings: Page spring)
+        self.spring(key, target, 0.36, d)
     }
 
     /// One flip-clock digit: a dark tile split in two halves. When the digit
@@ -576,6 +651,126 @@ impl<'p, 'a> Ui<'p, 'a> {
                 self.p.pop_local(saved);
                 self.p.pop_clip();
             }
+        }
+    }
+
+    /// A number whose digits roll like a reel when it changes. A place that changes rolls (old digit
+    /// out, new one in) and stays a little smaller and fainter white while it keeps changing; each place
+    /// keeps its own clock, so going from 22 to 34 the tens move once and are back to full size and white
+    /// while the ones are still moving. Places that did not change stay put. `suffix` (a "%") stays put
+    /// after the digits. `key` identifies the number between frames and `style.align` says where in `r` it sits.
+    pub fn roll_number(&mut self, r: Rect, key: u64, digits: &str, suffix: &str, style: &TextStyle) {
+        let now = self.now;
+        let fresh = |d: &str| (d.to_string(), d.to_string(), long_ago(now), now, Vec::new());
+        let (cur, prev, since, marks) = ROLL.with(|m| {
+            let mut m = m.borrow_mut();
+            let e = m.entry(key).or_insert_with(|| fresh(digits));
+            // coming back after a while: no roll for a stale number
+            if now.saturating_duration_since(e.3).as_secs_f32() > 2.0 {
+                *e = fresh(digits);
+            }
+            if e.0 != digits {
+                // each place (counted from the right) remembers when it last changed
+                let a: Vec<char> = e.0.chars().rev().collect();
+                let b: Vec<char> = digits.chars().rev().collect();
+                let len = a.len().max(b.len());
+                if e.4.len() < len {
+                    e.4.resize(len, long_ago(now));
+                }
+                for j in 0..len {
+                    if a.get(j) != b.get(j) {
+                        e.4[j] = now;
+                    }
+                }
+                e.1 = std::mem::replace(&mut e.0, digits.to_string());
+                e.2 = now;
+            }
+            e.3 = now;
+            let marks: Vec<f32> = e.4.iter().map(|t| now.saturating_duration_since(*t).as_secs_f32()).collect();
+            (e.0.clone(), e.1.clone(), now.saturating_duration_since(e.2).as_secs_f32(), marks)
+        });
+        let t = (since / NUM_ROLL_SECS).clamp(0.0, 1.0);
+        let rolling = t < 1.0 && prev != cur;
+        let dw = self.p.measure("0", style).0;
+        let sw = if suffix.is_empty() { 0.0 } else { self.p.measure(suffix, style).0 };
+        let new: Vec<char> = cur.chars().collect();
+        let old: Vec<char> = if rolling { prev.chars().collect() } else { Vec::new() };
+        let n = new.len().max(old.len());
+        let total = dw * n as f32 + sw;
+        let x0 = match style.align {
+            Align::Start => r.x,
+            Align::Center => r.cx() - total * 0.5,
+            Align::End => r.right() - total,
+        };
+        let mut cs = *style;
+        cs.align = Align::Center;
+        let grew = cur.parse::<i64>().unwrap_or(0) >= prev.parse::<i64>().unwrap_or(0);
+        let dir = if grew { 1.0 } else { -1.0 };
+        let e = 1.0 - (1.0 - t).powi(3);
+        // smear along the path while it moves fast, gone by the time it rests
+        let g = (1.0 - t).powi(2);
+        let bl = r.h * 0.22 * g;
+        let dim = style.color.with_a(style.color.a * NUM_DIM);
+        let a0 = self.p.alpha;
+        let mut busy = rolling;
+        self.p.push_clip(Rect::new(x0 - 2.0, r.y - bl, total + 4.0, r.h + 2.0 * bl));
+        for i in 0..n {
+            let x = x0 + dw * i as f32;
+            let nc = i.checked_sub(n - new.len()).and_then(|k| new.get(k)).copied();
+            let oc = i.checked_sub(n - old.len()).and_then(|k| old.get(k)).copied();
+            let moves = rolling && nc != oc;
+            // this place's own look: small and faint while it is changing, then it grows back
+            let ds_since = marks.get(n - 1 - i).copied().unwrap_or(f32::MAX);
+            let marked = moves || ds_since < NUM_HOLD + NUM_BACK;
+            let mut ds = cs;
+            let mut saved = None;
+            if marked {
+                busy = true;
+                let back = ((ds_since - NUM_HOLD) / NUM_BACK).clamp(0.0, 1.0);
+                let look = 1.0 - back * back * (3.0 - 2.0 * back);
+                let q = back - 1.0;
+                let grow = 1.0 + 2.2 * q * q * q + 1.2 * q * q; // 0 -> 1 with a small overshoot
+                let small = NUM_SMALL + (1.0 - NUM_SMALL) * grow;
+                ds.color = cs.color.lerp(dim, look);
+                saved = Some(self.p.push_scale(small, x + dw * 0.5, r.cy()));
+            }
+            if !moves {
+                if let Some(c) = nc {
+                    self.p.text(&c.to_string(), Rect::new(x, r.y, dw, r.h), &ds);
+                }
+            } else {
+                if let Some(c) = oc {
+                    let s = c.to_string();
+                    let y = r.y - dir * r.h * e;
+                    self.p.alpha = a0 * (1.0 - e) * 0.35 * g;
+                    self.p.text(&s, Rect::new(x, y - bl, dw, r.h), &ds);
+                    self.p.text(&s, Rect::new(x, y + bl, dw, r.h), &ds);
+                    self.p.alpha = a0 * (1.0 - e);
+                    self.p.text(&s, Rect::new(x, y, dw, r.h), &ds);
+                }
+                if let Some(c) = nc {
+                    let s = c.to_string();
+                    let y = r.y + dir * r.h * (1.0 - e);
+                    self.p.alpha = a0 * e * 0.35 * g;
+                    self.p.text(&s, Rect::new(x, y - bl, dw, r.h), &ds);
+                    self.p.text(&s, Rect::new(x, y + bl, dw, r.h), &ds);
+                    self.p.alpha = a0 * e;
+                    self.p.text(&s, Rect::new(x, y, dw, r.h), &ds);
+                }
+                self.p.alpha = a0;
+            }
+            if let Some(m) = saved {
+                self.p.pop_local(m);
+            }
+        }
+        self.p.pop_clip();
+        if sw > 0.0 {
+            let mut ss = *style;
+            ss.align = Align::Start;
+            self.p.text(suffix, Rect::new(x0 + dw * n as f32, r.y, sw + 4.0, r.h), &ss);
+        }
+        if busy {
+            self.fx.animate = true;
         }
     }
 
@@ -908,7 +1103,7 @@ impl<'p, 'a> Ui<'p, 'a> {
 
     /// "Working on it" without beams: a soft shimmer sliding along a rail, whitest and largest in
     /// the middle of the stretch.
-    fn line_sweep(&mut self, r: Rect, color: Color) {
+    fn line_sweep(&mut self, r: Rect, _color: Color) {
         if look_nothing() {
             return self.glyph_sweep(r);
         }
@@ -957,7 +1152,7 @@ impl<'p, 'a> Ui<'p, 'a> {
     }
 
     /// Spinning ring without beams: a dot ring with a bright head and a fading tail, circling.
-    fn line_ring_spin(&mut self, cx: f32, cy: f32, diameter: f32, _stroke: f32, color: Color) {
+    fn line_ring_spin(&mut self, cx: f32, cy: f32, diameter: f32, _stroke: f32, _color: Color) {
         if look_nothing() {
             return self.glyph_ring_spin(cx, cy, diameter);
         }

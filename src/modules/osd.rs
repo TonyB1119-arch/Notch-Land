@@ -44,8 +44,8 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 use super::{Cx, Module, ModuleId, Peek, SystemEvent, Trailing};
@@ -62,6 +62,8 @@ const PKEY_FRIENDLY_NAME: PROPERTYKEY =
 const OWN_CHANGE: windows::core::GUID = windows::core::GUID::from_u128(0x6d1c2a4e_93b7_4f0a_b5e1_0d4e7a9c3f21);
 /// Hotkey ids for the volume keys (the shell's own hotkeys start at 0x4E00).
 const KEYS: [(i32, VIRTUAL_KEY); 3] = [(0x4F00, VK_VOLUME_UP), (0x4F01, VK_VOLUME_DOWN), (0x4F02, VK_VOLUME_MUTE)];
+/// The volume keys with Ctrl held: the small 2 % steps (a plain press moves by the volume step, 2 % by default).
+const FINE_KEYS: [(i32, VIRTUAL_KEY); 2] = [(0x4F03, VK_VOLUME_UP), (0x4F04, VK_VOLUME_DOWN)];
 
 /// Last known output volume (an `f32` as bits; negative = not known yet) and panel brightness
 /// (percent, -1 = none), for the control center sliders.
@@ -186,6 +188,7 @@ impl Osd {
     fn sync_keys(&mut self, cx: &Cx, peeks_shown: bool) {
         let c = &cx.cfg.osd;
         STEP.store(c.volume_step, Ordering::Relaxed);
+        flyout::enable(c.brightness && c.replace_system_flyout);
         let want = self.tx.is_some() && c.volume && c.replace_system_flyout && peeks_shown;
         match (want, self.keys) {
             (true, None) => {
@@ -198,6 +201,9 @@ impl Osd {
                         crate::log!("osd: volume key {:#x} unavailable: {e}", vk.0);
                     }
                 }
+                for (id, vk) in FINE_KEYS {
+                    let _ = unsafe { RegisterHotKey(Some(hwnd.hwnd()), id, MOD_CONTROL, vk.0 as u32) };
+                }
                 self.keys = Some(hwnd);
             }
             (false, Some(hwnd)) => {
@@ -209,6 +215,9 @@ impl Osd {
 
     fn release_keys(&mut self, hwnd: SendHwnd) {
         for (id, _) in KEYS {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd.hwnd()), id) };
+        }
+        for (id, _) in FINE_KEYS {
             let _ = unsafe { UnregisterHotKey(Some(hwnd.hwnd()), id) };
         }
         self.keys = None;
@@ -266,6 +275,13 @@ impl Module for Osd {
             SystemEvent::ConfigReloaded => self.sync_keys(cx, crate::app::peeks_shown()),
             SystemEvent::PeeksShown(shown) => self.sync_keys(cx, *shown),
             SystemEvent::Hotkey(id) if self.keys.is_some() => {
+                if let Some(&(_, vk)) = FINE_KEYS.iter().find(|k| k.0 == *id) {
+                    let dir = if vk == VK_VOLUME_UP { 2 } else { -2 };
+                    if let Some(tx) = &self.tx {
+                        let _ = tx.send(Cmd::Step(dir));
+                    }
+                    return;
+                }
                 let cmd = match KEYS.iter().find(|k| k.0 == *id).map(|k| k.1) {
                     Some(VK_VOLUME_UP) => Cmd::Step(1),
                     Some(VK_VOLUME_DOWN) => Cmd::Step(-1),
@@ -307,7 +323,12 @@ impl Module for Osd {
                 LEVEL_BITS.store(level.to_bits(), Ordering::Relaxed);
                 self.muted = muted;
                 if (changed || forced) && cx.cfg.osd.volume {
-                    cx.fx.peek(self.volume_peek());
+                    // (the macOS pop-up under the top bar instead of the notch's, when it is on)
+                    if cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                        crate::toasts::hud(0, level, muted, &short_device(&self.device));
+                    } else {
+                        cx.fx.peek(self.volume_peek());
+                    }
                 }
             }
             OsdMsg::NextDevice => {
@@ -330,8 +351,14 @@ impl Module for Osd {
                     ("Output", "Couldn't switch device".to_string())
                 };
                 let color = if ok { palette::BLUE } else { palette::ORANGE };
-                cx.fx
-                    .peek(Peek::new(Icon::Headphones, color, title, sub).key("osd-device").duration_ms(2400).instant());
+                // (with the macOS pop-ups, a switched output shows on the volume pop-up)
+                if ok && cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                    crate::toasts::hud(0, self.level, self.muted, &sub);
+                } else {
+                    cx.fx.peek(
+                        Peek::new(Icon::Headphones, color, title, sub).key("osd-device").duration_ms(2400).instant(),
+                    );
+                }
             }
             OsdMsg::MicState(muted) => self.mic_muted = Some(muted),
             OsdMsg::Mic(muted) => {
@@ -339,7 +366,7 @@ impl Module for Osd {
                     let first = self.mic_muted.is_none();
                     self.mic_muted = Some(muted);
                     if !first && cx.cfg.osd.volume {
-                        let (color, text) = if muted { (palette::PINK, "Muted") } else { (palette::BLUE, "On") };
+                        let (color, text) = if muted { (palette::PINK, "Muted") } else { (palette::BLUE, "Unmuted") };
                         cx.fx.peek(
                             Peek::new(Icon::Mic, color, "Microphone", text).key("osd-mic").duration_ms(1800).instant(),
                         );
@@ -350,7 +377,9 @@ impl Module for Osd {
                 let changed = self.brightness != Some(b);
                 self.brightness = Some(b);
                 BRIGHT_PCT.store(b.min(100) as i32, Ordering::Relaxed);
-                if changed && cx.cfg.osd.brightness {
+                if changed && cx.cfg.osd.brightness && cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                    crate::toasts::hud(1, b.min(100) as f32 / 100.0, false, "Display");
+                } else if changed && cx.cfg.osd.brightness {
                     let frac = b.min(100) as f32 / 100.0;
                     cx.fx.peek(
                         Peek::new(Icon::Brightness, Color::white(0.92), "Brightness", "")
@@ -486,8 +515,14 @@ fn volume_worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                         let level = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                         // either volume key unmutes, as in Windows
                         let _ = v.SetMute(false, &OWN_CHANGE);
-                        let _ = v
-                            .SetMasterVolumeLevelScalar(stepped(level, dir, STEP.load(Ordering::Relaxed)), &OWN_CHANGE);
+                        let _ = v.SetMasterVolumeLevelScalar(
+                            stepped(
+                                level,
+                                dir.signum(),
+                                if dir.abs() >= 2 { 2 } else { STEP.load(Ordering::Relaxed).max(1) },
+                            ),
+                            &OWN_CHANGE,
+                        );
                         report(v, &bus);
                     }
                 }
@@ -556,6 +591,59 @@ unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     let id = p.to_string().ok();
     CoTaskMemFree(Some(p.0 as *const std::ffi::c_void));
     id
+}
+
+/// The playback devices (id, name, whether it is the default), for the menu bar's floating mixer. Call from a worker thread.
+pub fn outputs() -> Vec<(String, String, bool, f32)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return Vec::new();
+        };
+        let cur = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| device_id(&d));
+        let mut out = Vec::new();
+        if let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            for i in 0..list.GetCount().unwrap_or(0) {
+                if let Ok(d) = list.Item(i) {
+                    if let Some(id) = device_id(&d) {
+                        let on = Some(&id) == cur.as_ref();
+                        let vol = d
+                            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                            .ok()
+                            .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
+                            .unwrap_or(0.5);
+                        out.push((id, short_device(&device_name(&d)), on, vol));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Sets the volume of the playback device `id` (the menu bar's floating mixer; call from a worker thread).
+pub fn set_output_volume(id: &str, v: f32) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let w: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(d) = en.GetDevice(PCWSTR(w.as_ptr())) else {
+            return;
+        };
+        if let Ok(vol) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            let _ = vol.SetMute(false, std::ptr::null());
+            let _ = vol.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+        }
+    }
+}
+
+/// Makes `id` the default playback device (on its own thread), from the menu bar's floating mixer.
+pub fn use_output(id: String) {
+    let _ = std::thread::Builder::new().name("osd-use-output".into()).spawn(move || {
+        let _ = set_default_output(&id);
+    });
 }
 
 /// Pick the playback device after the current default and make it the default.
@@ -758,6 +846,7 @@ fn brightness_worker(bus: Bus) {
                 events.Next(WBEM_INFINITE, &mut objs, &mut n).ok()?;
                 if let Some(b) = objs[0].take().and_then(|o| read_int(&o, w!("Brightness"))) {
                     bus.to_module(ID, OsdMsg::Brightness(b.min(100) as u8));
+                    flyout::suppress();
                 }
             }
         }
@@ -779,6 +868,134 @@ unsafe fn read_int(obj: &IWbemClassObject, name: PCWSTR) -> Option<u32> {
     };
     let _ = VariantClear(&mut v);
     out
+}
+
+/// The Windows brightness flyout, kept off the screen. It appears a moment after the brightness changes, so
+/// only for about a second after each change (never otherwise, so no idle cost) any small topmost window of
+/// the shell is hidden and moved out of sight.
+mod flyout {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_TOPMOST,
+    };
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static DIAG_DONE: AtomicBool = AtomicBool::new(false);
+
+    pub fn enable(on: bool) {
+        ON.store(on, Ordering::Relaxed);
+    }
+
+    struct Ctx {
+        seen: Vec<isize>,
+        hidden: u32,
+        diag: bool,
+    }
+
+    fn exe_name(pid: u32) -> String {
+        if pid <= 4 {
+            return String::new();
+        }
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return String::new();
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            full.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+        }
+    }
+
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if !IsWindowVisible(h).as_bool() {
+            return true.into();
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            return true.into();
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return true.into();
+        }
+        let (w, ht) = (r.right - r.left, r.bottom - r.top);
+        // a flyout is a small pill; the taskbar, menus and the desktop are far bigger
+        if !(80..=800).contains(&w) || !(30..=300).contains(&ht) {
+            return true.into();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return true.into();
+        }
+        let mut cb = [0u16; 80];
+        let n = GetClassNameW(h, &mut cb).max(0) as usize;
+        let class = String::from_utf16_lossy(&cb[..n]);
+        let exe = exe_name(pid);
+        if ctx.diag {
+            crate::log!(
+                "osd: small topmost window: class={class} exe={exe} {w}x{ht} at {},{} ex={ex:#x}",
+                r.left,
+                r.top
+            );
+            return true.into();
+        }
+        let shell = matches!(
+            exe.as_str(),
+            "explorer.exe" | "shellexperiencehost.exe" | "shellhost.exe" | "systemsettings.exe" | "textinputhost.exe"
+        );
+        let keep =
+            class.starts_with("Shell_") || matches!(class.as_str(), "Progman" | "WorkerW" | "NotifyIconOverflowWindow");
+        if !shell || keep {
+            return true.into();
+        }
+        if !ctx.seen.contains(&(h.0 as isize)) {
+            ctx.seen.push(h.0 as isize);
+            crate::log!("osd: hiding system flyout class={class} exe={exe} {w}x{ht}");
+        }
+        let _ = ShowWindow(h, SW_HIDE);
+        if IsWindowVisible(h).as_bool() {
+            let _ = SetWindowPos(h, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ctx.hidden += 1;
+        true.into()
+    }
+
+    /// Called right after a brightness change: watch for the system flyout for a moment and hide it.
+    pub fn suppress() {
+        if !ON.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut ctx = Ctx { seen: Vec::new(), hidden: 0, diag: false };
+        for _ in 0..48 {
+            std::thread::sleep(Duration::from_millis(25));
+            unsafe {
+                let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+            }
+        }
+        // nothing found the first time: write down what small topmost windows exist, to find the right one
+        if ctx.hidden == 0 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
+            ctx.diag = true;
+            std::thread::sleep(Duration::from_millis(60));
+            crate::log!("osd: no system flyout matched; listing small topmost windows");
+            unsafe {
+                let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

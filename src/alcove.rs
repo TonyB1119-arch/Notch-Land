@@ -19,9 +19,13 @@ pub const LEFT: f32 = 30.0;
 pub const RIGHT: f32 = 54.0;
 pub const BOTTOM: f32 = 26.0;
 /// Height of the home page.
-pub const HOME_H: f32 = 142.0;
-/// Width of the column of load and battery readings on the right of the home page.
-const STATS_W: f32 = 140.0;
+pub const HOME_H: f32 = 118.0;
+/// The home page while the mirror's camera view is open: taller, so the picture has room.
+pub const HOME_MIRROR_H: f32 = 200.0;
+/// The even gap between the clock and the two small widgets beside it: as wide as there is room
+/// for, but never wider than GAP, and the sky label leaves the date line before it gets under MIN_GAP.
+const GAP: f32 = 32.0;
+const MIN_GAP: f32 = 22.0;
 
 /// How many dots show at once; the window follows the open page.
 const MAX_DOTS: usize = 7;
@@ -48,83 +52,92 @@ fn stage(i: usize) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub fn home(ui: &mut Ui, r: Rect, modules: &mut [Box<dyn Module>]) {
+pub fn home(ui: &mut Ui, full: Rect, modules: &mut [Box<dyn Module>]) {
+    // the widgets keep one compact size and stay at the top; only the camera view grows past them
+    let r = Rect::new(full.x, full.y, full.w, HOME_H.min(full.h));
     let base = ui.p.alpha;
-    // settings gear, top left
-    let gear = Rect::new(r.x - 4.0, r.y - 8.0, 22.0, 22.0);
-    let hover = ui.hovered(gear);
-    if hover {
-        ui.hot = true;
-    }
-    let a = ui.glide(gkey("alcove-gear", 0), if hover { 1.0 } else { 0.0 });
-    ui.p.icon(Icon::Settings, gear, Color::white(0.45 + 0.45 * a));
-    if ui.clicked(gear) {
-        ui.fx.open_page = Some("settings");
-    }
-
-    ui.p.alpha = base * stage(2);
-    side_stats(ui, r, modules);
-    ui.p.alpha = base * stage(1);
 
     let brief = crate::modules::weather::brief();
     let unit = if ui.cfg.weather.units == "imperial" { "F" } else { "C" };
 
-    // left: weather
-    let left_w = 150.0;
-    let wy = r.cy() - 35.0;
-    let mut left_end = r.x + left_w * 0.8;
-    match &brief {
+    // the three parts are measured first, so the gaps between them can be even
+    // left: the weather
+    let temp_style = TextStyle::new(30.0, Color::white(1.0)).semibold();
+    let place_style = TextStyle::new(13.0, palette::TEXT_DIM);
+    let off_style = TextStyle::new(13.0, palette::TEXT_FAINT);
+    let (temp_txt, place) = match &brief {
         Some(b) => {
-            b.draw_icon(ui.p, Rect::new(r.x, wy, 40.0, 40.0));
-            let temp = TextStyle::new(30.0, Color::white(1.0)).semibold();
-            let temp_txt = format!("{:.0}°{unit}", b.temp);
-            let (temp_w, _) = ui.p.measure(&temp_txt, &temp);
-            left_end = r.x + 50.0 + temp_w;
-            ui.p.text(&temp_txt, Rect::new(r.x + 50.0, wy - 2.0, left_w - 50.0, 44.0), &temp);
             let mut place = b.place.clone();
             if place.chars().count() > 18 {
                 place = place.chars().take(17).collect::<String>() + "…";
             }
-            ui.p.text(&place, Rect::new(r.x, wy + 48.0, left_w, 20.0), &TextStyle::new(13.0, palette::TEXT_DIM));
+            (format!("{:.0}°{unit}", b.temp), place)
         }
-        None => {
-            ui.p.icon(Icon::Cloud, Rect::new(r.x, wy, 36.0, 36.0), Color::white(0.3));
-            ui.p.text(
-                "Weather is off",
-                Rect::new(r.x + 46.0, wy, left_w, 36.0),
-                &TextStyle::new(13.0, palette::TEXT_FAINT),
-            );
-        }
-    }
-
-    // centre: the time, the date and the sky
-    ui.p.alpha = base * stage(0);
+        None => (String::new(), String::new()),
+    };
+    let temp_w = ui.p.measure(&temp_txt, &temp_style).0;
+    let place_w = ui.p.measure(&place, &place_style).0;
+    let left_w = if brief.is_some() {
+        (50.0 + temp_w).max(place_w)
+    } else {
+        46.0 + ui.p.measure("Weather is off", &off_style).0
+    };
+    // right: the readings
+    let (rows, lab_w, val_w) = stats_layout(ui, modules);
+    let right_w = lab_w + 12.0 + val_w;
+    // centre: the time and the date, in the middle of the notch
     let (h, m, _s, suffix, date) = crate::app::clock_parts();
     let time = format!("{h:02}:{m:02}");
-    let big = TextStyle::new(58.0, Color::white(1.0)).weight(700).center();
-    // halfway between the middle of the notch and the middle of the space between the weather
-    // and the readings, which looks centred with the page dots on the right
-    let cx = ((left_end + (r.right() - STATS_W)) * 0.5 + r.cx() + (RIGHT - LEFT) * 0.5) * 0.5;
-    let area = Rect::new(cx - 190.0, r.y, 380.0, r.h);
-    // the digits and the AM/PM mark are centred together, so the whole clock sits in the middle
-    let suffix_style = TextStyle::new(15.0, palette::TEXT_DIM).semibold();
+    let big = TextStyle::new(48.0, Color::white(1.0)).weight(700).center();
+    let suffix_style = TextStyle::new(14.0, palette::TEXT_DIM).semibold();
     let (tw, _) = ui.p.measure(&time, &big);
     let (sw, _) = if suffix.is_empty() { (0.0, 0.0) } else { ui.p.measure(&suffix, &suffix_style) };
-    let gap = if suffix.is_empty() { 0.0 } else { 8.0 };
-    let left = cx - (tw + gap + sw) * 0.5;
-    ui.p.text(&time, Rect::new(left - 4.0, r.y + 16.0, tw + 8.0, 72.0), &big);
-    if !suffix.is_empty() {
-        ui.p.text(&suffix, Rect::new(left + tw + gap, r.y + 40.0, sw + 8.0, 24.0), &suffix_style);
-    }
-    let sub = match &brief {
+    let gap = if suffix.is_empty() { 0.0 } else { 7.0 };
+    let clock_w = tw + gap + sw;
+    let sub_style = TextStyle::new(14.0, palette::TEXT_DIM).medium().center();
+    let mut sub = match &brief {
         Some(b) => format!("{date}  ·  {}", b.label),
-        None => date,
+        None => date.clone(),
     };
-    ui.p.text(
-        &sub,
-        Rect::new(area.x, r.y + 98.0, area.w, 24.0),
-        &TextStyle::new(15.0, palette::TEXT_DIM).medium().center(),
-    );
+    let cx = r.cx() + (RIGHT - LEFT) * 0.5;
+    let room = |block: f32| ((cx - block * 0.5) - r.x - left_w).min(r.right() - (cx + block * 0.5) - right_w);
+    let mut block = clock_w.max(ui.p.measure(&sub, &sub_style).0);
+    if room(block) < MIN_GAP {
+        // the sky label gives way before anything gets crowded
+        sub = date;
+        block = clock_w.max(ui.p.measure(&sub, &sub_style).0);
+    }
+    let g = room(block).clamp(14.0, GAP);
+    let wx = cx - block * 0.5 - g - left_w;
+    let sx = cx + block * 0.5 + g;
+
+    // draw: the weather
+    ui.p.alpha = base * stage(1);
+    let wy = r.cy() - 35.0;
+    match &brief {
+        Some(b) => {
+            b.draw_icon(ui.p, Rect::new(wx, wy, 40.0, 40.0));
+            crate::modules::weather::glass_tick(ui);
+            ui.p.text(&temp_txt, Rect::new(wx + 50.0, wy - 2.0, temp_w + 8.0, 44.0), &temp_style);
+            ui.p.text(&place, Rect::new(wx, wy + 48.0, place_w + 8.0, 20.0), &place_style);
+        }
+        None => {
+            ui.p.icon(Icon::Cloud, Rect::new(wx, wy, 36.0, 36.0), Color::white(0.3));
+            ui.p.text("Weather is off", Rect::new(wx + 46.0, wy, left_w, 36.0), &off_style);
+        }
+    }
+    // the clock and the date
+    ui.p.alpha = base * stage(0);
+    let left = cx - clock_w * 0.5;
+    let ty = r.cy() - 51.0;
+    ui.p.text(&time, Rect::new(left - 4.0, ty, tw + 8.0, 62.0), &big);
+    if !suffix.is_empty() {
+        ui.p.text(&suffix, Rect::new(left + tw + gap, ty + 19.0, sw + 8.0, 24.0), &suffix_style);
+    }
+    ui.p.text(&sub, Rect::new(cx - block * 0.5 - 20.0, r.cy() + 17.0, block + 40.0, 24.0), &sub_style);
+    // the readings
+    ui.p.alpha = base * stage(2);
+    side_stats(ui, r, sx, &rows, lab_w, val_w);
     ui.p.alpha = base;
 }
 
@@ -160,7 +173,7 @@ pub fn rail(ui: &mut Ui, view: Rect, tabs: &[(ModuleId, Icon, String)], page: Mo
 
     // the dots scroll with the window and the white pill glides to the open page
     let fo = ui.glide(gkey("alcove-first", 0), first as f32);
-    let cp = ui.glide(gkey("alcove-pos", 0), cur as f32);
+    let cp = ui.page_spring(gkey("alcove-pos", 0), cur as f32);
     let x = right - 22.0;
     let scrolling = n > MAX_DOTS;
     for (i, tab) in tabs.iter().enumerate() {
@@ -186,36 +199,47 @@ pub fn rail(ui: &mut Ui, view: Rect, tabs: &[(ModuleId, Icon, String)], page: Mo
 
 /// Processor, memory and battery as a column on the right of the home page: each a small
 /// label with its value and a thin capsule gauge.
-fn side_stats(ui: &mut Ui, r: Rect, modules: &[Box<dyn Module>]) {
-    let x = r.right() - STATS_W;
-    let pitch = 30.0;
-    let mut y = r.cy() - pitch * 1.5 + 4.0;
-    let label = TextStyle::new(14.0, palette::TEXT_DIM).medium();
-    let value = TextStyle::new(17.0, Color::white(1.0)).semibold().right();
+/// The readings of the home page (name, number, warn) and the widths of the name and number columns.
+/// The numbers carry no percent sign; the column is the same width whatever the values are.
+fn stats_layout(ui: &mut Ui, modules: &[Box<dyn Module>]) -> (Vec<(&'static str, String, bool)>, f32, f32) {
     let mut inds = Vec::new();
     for m in modules.iter().filter(|m| m.id() == "battery") {
         m.indicators(&mut inds);
     }
     let battery = inds.iter().find_map(|i| i.battery);
-    let rows = [
-        ("Processor", crate::modules::stats::cpu_percent().map_or("--".to_string(), |v| format!("{v}%")), false),
-        ("Memory", crate::modules::stats::ram_percent().map_or("--".to_string(), |v| format!("{v}%")), false),
+    let rows = vec![
+        ("CPU", crate::modules::stats::cpu_percent().map_or("--".to_string(), |v| v.to_string()), false),
+        ("RAM", crate::modules::stats::ram_percent().map_or("--".to_string(), |v| v.to_string()), false),
         match battery {
             Some((level, charging)) => (
                 if charging { "Charging" } else { "Battery" },
-                format!("{:.0}%", level * 100.0),
+                format!("{:.0}", level * 100.0),
                 level < 0.2 && !charging,
             ),
             None => ("Battery", "AC".to_string(), false),
         },
     ];
+    let label = TextStyle::new(14.0, palette::TEXT_DIM).medium();
+    let value = TextStyle::new(17.0, Color::white(1.0)).semibold().right();
+    let lab_w = rows.iter().map(|(n, _, _)| ui.p.measure(n, &label).0).fold(0.0, f32::max);
+    let min_w = ui.p.measure("100", &value).0;
+    let val_w = rows.iter().map(|(_, t, _)| ui.p.measure(t, &value).0).fold(min_w, f32::max);
+    (rows, lab_w, val_w)
+}
+
+/// The readings, with their left edge at `x`: the name, a short gap, the number lined up on the right.
+fn side_stats(ui: &mut Ui, r: Rect, x: f32, rows: &[(&'static str, String, bool)], lab_w: f32, val_w: f32) {
+    let pitch = 30.0;
+    let mut y = r.cy() - pitch * 1.5 + 4.0;
+    let label = TextStyle::new(14.0, palette::TEXT_DIM).medium();
+    let value = TextStyle::new(17.0, Color::white(1.0)).semibold().right();
     for (name, txt, warn) in rows {
-        ui.p.text(name, Rect::new(x, y, STATS_W - 54.0, 24.0), &label);
+        ui.p.text(name, Rect::new(x, y, lab_w + 6.0, 24.0), &label);
         let mut v = value;
-        if warn {
+        if *warn {
             v.color = palette::RED;
         }
-        ui.p.text(&txt, Rect::new(x + STATS_W - 60.0, y, 60.0, 24.0), &v);
+        ui.p.text(txt, Rect::new(x + lab_w + 6.0, y, val_w + 6.0, 24.0), &v);
         y += pitch;
     }
 }
@@ -226,7 +250,7 @@ pub fn battery_glyph(ui: &mut Ui, r: Rect, level: f32, charging: bool) {
     // a squircle: nearly as tall as it is wide, with generously rounded corners
     let bw = (r.h * 1.7).min(r.w - 4.0);
     let body = Rect::new(r.x + (r.w - 4.0 - bw) * 0.5, r.y, bw, r.h);
-    let col = crate::app::battery_color(level, charging);
+    let col = Color::white(0.96); // 293: monochrome
     let rad = body.h * 0.36;
     ui.p.fill_rounded(body, rad, Color::white(0.16));
     let inner = body.inset(2.5);
@@ -235,6 +259,105 @@ pub fn battery_glyph(ui: &mut Ui, r: Rect, level: f32, charging: bool) {
     ui.p.fill_rounded(Rect::new(body.right() + 1.5, r.cy() - 3.0, 2.5, 6.0), 1.25, Color::white(0.35));
     if charging {
         ui.p.icon(Icon::Bolt, Rect::centered(body.cx(), body.cy(), body.h * 0.8, body.h * 0.8), Color::black(0.78));
+    }
+}
+
+/// The speaker with up to three curved sound waves (`waves` 0..=3); a negative number draws it crossed out.
+pub fn speaker_glyph(ui: &mut Ui, r: Rect, c: Color, waves: i32) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    let key = (152u8, 1, crate::gfx::q(s), 0, 0);
+    let z = crate::gfx::uq(key.2);
+    ui.p.fill_cached(key, b.x, b.y, c, |pb| {
+        pb.rounded_poly(
+            &[
+                (z * 0.06, z * 0.38),
+                (z * 0.28, z * 0.38),
+                (z * 0.54, z * 0.16),
+                (z * 0.54, z * 0.84),
+                (z * 0.28, z * 0.62),
+                (z * 0.06, z * 0.62),
+            ],
+            z * 0.085,
+        );
+    });
+    let w = s * 0.085;
+    if waves < 0 {
+        ui.p.line(b.x + s * 0.68, b.y + s * 0.36, b.x + s * 0.94, b.y + s * 0.64, w, c);
+        ui.p.line(b.x + s * 0.94, b.y + s * 0.36, b.x + s * 0.68, b.y + s * 0.64, w, c);
+        return;
+    }
+    let (cx, cy) = (b.x + s * 0.46, b.cy());
+    for i in 0..waves.min(3) {
+        let rad = s * (0.20 + 0.14 * i as f32);
+        let half = 0.70_f32;
+        let mut prev: Option<(f32, f32)> = None;
+        for k in 0..=8 {
+            let a = -half + 2.0 * half * k as f32 / 8.0;
+            let p = (cx + rad * a.cos(), cy + rad * a.sin());
+            if let Some(q) = prev {
+                ui.p.line(q.0, q.1, p.0, p.1, w, c);
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+/// A solid, single-colour icon for the level popups (volume, brightness); any other icon is the normal glyph.
+pub fn hud_icon(ui: &mut Ui, icon: Icon, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    match icon {
+        Icon::Volume | Icon::Mute => {
+            let key = (152u8, 1, crate::gfx::q(s), 0, 0);
+            let z = crate::gfx::uq(key.2);
+            ui.p.fill_cached(key, b.x, b.y, c, |pb| {
+                pb.rounded_poly(
+                    &[
+                        (z * 0.06, z * 0.38),
+                        (z * 0.28, z * 0.38),
+                        (z * 0.54, z * 0.16),
+                        (z * 0.54, z * 0.84),
+                        (z * 0.28, z * 0.62),
+                        (z * 0.06, z * 0.62),
+                    ],
+                    z * 0.085,
+                );
+            });
+            if icon == Icon::Mute {
+                let w = s * 0.09;
+                ui.p.line(b.x + s * 0.68, b.y + s * 0.36, b.x + s * 0.94, b.y + s * 0.64, w, c);
+                ui.p.line(b.x + s * 0.94, b.y + s * 0.36, b.x + s * 0.68, b.y + s * 0.64, w, c);
+            } else {
+                for (x, h) in [(0.70, 0.26), (0.84, 0.46)] {
+                    let hh = s * h;
+                    ui.p.fill_rounded(
+                        Rect::new(b.x + s * x - s * 0.045, b.cy() - hh * 0.5, s * 0.09, hh),
+                        s * 0.045,
+                        c,
+                    );
+                }
+            }
+        }
+        Icon::Brightness => {
+            ui.p.fill_circle(b.cx(), b.cy(), s * 0.24, c);
+            for k in 0..8 {
+                let (sn, cs) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                ui.p.line(
+                    b.cx() + cs * s * 0.38,
+                    b.cy() + sn * s * 0.38,
+                    b.cx() + cs * s * 0.49,
+                    b.cy() + sn * s * 0.49,
+                    s * 0.09,
+                    c,
+                );
+            }
+        }
+        _ => {
+            if !crate::gfx::icons::rounded(&mut ui.p, icon, r, c) {
+                ui.p.icon(icon, r, c);
+            }
+        }
     }
 }
 
@@ -249,41 +372,57 @@ pub fn signal_bars(ui: &mut Ui, r: Rect, bars: u8, color: Color) {
     }
 }
 
-/// The strip at the top of the network pages: a round icon, what is going on, a refresh
-/// button and the on/off switch. Returns (refresh pressed, switch pressed).
+/// The top row of the Wi-Fi and Bluetooth pages, built like every other page's title row: the round
+/// badge and the name, what is going on in dim text beside them, then a refresh button and the on/off
+/// switch on the right. Returns (refresh pressed, switch pressed, the room the dim text has).
 #[allow(clippy::too_many_arguments)]
-pub fn status_tile(
+pub fn net_head(
     ui: &mut Ui,
     r: Rect,
     icon: Icon,
     tint: Color,
+    name: &str,
     text: &str,
     text_color: Color,
     on: Option<bool>,
     spinning: bool,
-) -> (bool, bool) {
-    tile(ui, r, r.h * 0.5, false);
-    let d = r.h - 14.0;
-    let c = Rect::new(r.x + 7.0, r.y + 7.0, d, d);
-    ui.p.icon(icon, c.inset(d * 0.2), tint);
-    let mut right = r.right() - 12.0;
+) -> (bool, bool, Rect) {
+    title(ui, r, icon, tint, name, "");
+    let mut right = r.right();
     let mut toggled = false;
     if let Some(v) = on {
         let sw = Rect::new(right - 44.0, r.y, 44.0, r.h);
         toggled = crate::modules::widgets::switch(ui, sw, v, tint);
-        right = sw.x - 8.0;
+        right = sw.x - 6.0;
     }
     if spinning {
         ui.animate_slow();
     }
-    let rb = Rect::new(right - 30.0, r.cy() - 15.0, 30.0, 30.0);
+    let rb = Rect::new(right - 28.0, r.cy() - 14.0, 28.0, 28.0);
     let refresh = round_button(ui, rb, Icon::Refresh, false);
-    ui.p.text(
-        text,
-        Rect::new(c.right() + 12.0, r.y, (rb.x - c.right() - 20.0).max(0.0), r.h),
-        &TextStyle::new(15.0, text_color).semibold(),
-    );
-    (refresh, toggled)
+    let x = r.x + title_w(ui, r, name);
+    let note = Rect::new(x, r.y, (rb.x - x - 10.0).max(0.0), r.h);
+    ui.p.text(text, note, &TextStyle::new(13.0, text_color).medium());
+    (refresh, toggled, note)
+}
+
+/// One network or device as a tall card in the sideways row (like the downloads and clipboard cards).
+/// The connected one is lit a little brighter.
+pub fn net_card(ui: &mut Ui, c: Rect, hover: bool, lit: bool) {
+    ROW.with(|r| r.borrow_mut().1.push(c));
+    let base = if lit { 0.16 } else { 0.07 };
+    ui.p.fill_rounded(c, 24.0, Color::white(base + if hover { 0.05 } else { 0.0 }));
+}
+
+/// The round badge behind a card's icon: a white disc when connected, the quiet page badge otherwise.
+pub fn net_badge(ui: &mut Ui, c: Rect, lit: bool, key: usize) {
+    if lit {
+        ui.p.fill_circle(c.cx(), c.cy(), c.w.min(c.h) * 0.5, Color::white(0.94));
+    } else if crate::ui::mono_icons() {
+        icon_chip(ui, c, key);
+    } else {
+        ui.p.fill_circle(c.cx(), c.cy(), c.w.min(c.h) * 0.5, Color::white(0.08));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -340,9 +479,14 @@ pub fn peek_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     match &pk.image {
         Some(img) => ui.p.image(img, tile_r, 15.0, 1.0),
         None => {
-            // just the icon on the plain black (on a little glass disc in the monochrome look)
-            icon_chip(ui, tile_r.inset(1.0), 1);
-            ui.p.icon(pk.icon, tile_r.inset(5.0), pk.accent.lerp(Color::white(1.0), 0.15));
+            if pk.icon == Icon::Headphones {
+                // sound going to headphones: the AirPods, not a tinted headphones icon
+                crate::app::airpods_art(ui, tile_r, 1.0);
+            } else {
+                // just the icon on the plain black (on a little glass disc in the monochrome look)
+                icon_chip(ui, tile_r.inset(1.0), 1);
+                hud_icon(ui, pk.icon, tile_r.inset(5.0), pk.accent.lerp(Color::white(1.0), 0.15));
+            }
         }
     }
 
@@ -393,6 +537,11 @@ pub fn peek_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     }
 }
 
+/// Where the little "Read" circle sits in a notification popup (`inner` is the popup's content box).
+pub fn notify_read_rect(inner: Rect) -> Rect {
+    Rect::centered(inner.right() - 23.0, inner.cy(), 46.0, 46.0)
+}
+
 fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     use crate::modules::Trailing;
     // avatar: a round tile with the sender's first letter and a small app badge
@@ -405,12 +554,19 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     ui.p.fill_circle(bx, by, 10.5, Color::white(0.95));
     ui.p.icon(pk.icon, Rect::centered(bx, by, 13.0, 13.0), palette::INK);
 
-    // the unread count as a red badge on the right
+    // under the pointer a little round "Read" drops in (it puts the popup away; the notice stays in the list)
+    let hov = ui.hovered(inner.expand(10.0));
+    let pop = ui.spring(crate::ui::rect_key(inner, "notify-read"), if hov { 1.0 } else { 0.0 }, 0.3, 1.0);
+
+    // the unread count as a red badge on the right (it steps aside for the circle)
     let mut right = inner.right();
     if let Trailing::Text(count, color) = &pk.trailing {
+        let a0 = ui.p.alpha;
+        ui.p.alpha = a0 * (1.0 - pop.clamp(0.0, 1.0));
         let c = Rect::centered(right - 12.0, inner.cy() - 14.0, 24.0, 24.0);
         ui.p.fill_circle(c.cx(), c.cy(), 12.0, *color);
         ui.p.text(count, c, &TextStyle::new(13.0, Color::white(1.0)).semibold().center());
+        ui.p.alpha = a0;
         right -= 34.0;
     }
 
@@ -421,6 +577,25 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     ui.p.text(&pk.title, Rect::new(tx, top, tw, 24.0), &TextStyle::new(16.0, Color::white(1.0)).semibold());
     ui.p.text(&pk.subtitle, Rect::new(tx, top + 25.0, tw, 38.0), &TextStyle::new(13.5, palette::TEXT_DIM).wrap().top());
     ui.p.pop_clip();
+
+    if pop > 0.02 {
+        let rr = notify_read_rect(inner);
+        let (cx, cy) = (rr.cx(), rr.cy() - 12.0 * (1.0 - pop));
+        let over = ui.hovered(rr);
+        let a0 = ui.p.alpha;
+        ui.p.alpha = a0 * pop.clamp(0.0, 1.0);
+        let prev = ui.p.push_scale(pop.max(0.0), cx, cy);
+        ui.p.text(
+            "Read",
+            Rect::centered(cx, cy, 56.0, 24.0),
+            &TextStyle::new(14.0, Color::white(if over { 1.0 } else { 0.78 })).semibold().center(),
+        );
+        ui.p.pop_local(prev);
+        ui.p.alpha = a0;
+        if pop < 0.999 || over {
+            ui.animate();
+        }
+    }
 }
 
 fn conn_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
@@ -428,7 +603,7 @@ fn conn_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     // a plain icon, a small caption and the name in bold
     let cy = inner.cy();
     let ic = Rect::centered(inner.x + 14.0, cy, 26.0, 26.0);
-    ui.p.icon(pk.icon, ic, Color::white(0.92));
+    hud_icon(ui, pk.icon, ic, Color::white(0.92));
     let (caption, name) = if pk.key == Some("devices") {
         (pk.title.clone(), pk.subtitle.clone())
     } else {
@@ -503,7 +678,10 @@ fn chip_body(ui: &mut Ui, c: Rect, radius: f32, h: f32, k: f32) {
     let sweeps: [f32; 4] = [1.2, 0.9, 0.6, 0.3];
     let r = (radius - 0.5).max(1.0);
     let quarter = std::f32::consts::FRAC_PI_4;
-    let corners = [(c.right() - radius, c.y + radius, quarter), (c.x + radius, c.bottom() - radius, quarter + std::f32::consts::PI)];
+    let corners = [
+        (c.right() - radius, c.y + radius, quarter),
+        (c.x + radius, c.bottom() - radius, quarter + std::f32::consts::PI),
+    ];
     for (cx, cy, mid) in corners {
         for sw in sweeps {
             ui.p.arc_cached(cx, cy, r, mid - sw * 0.5, sw, 1.3, Color::white(peak));
@@ -514,7 +692,7 @@ fn chip_body(ui: &mut Ui, c: Rect, radius: f32, h: f32, k: f32) {
 /// A Wi-Fi / Bluetooth style tab. The chosen one is a soft fill with white text (no ring or
 /// highlights); the others are plain, dim text on the notch itself. Without monochrome icons it is the
 /// ordinary white-when-chosen `chip`.
-pub fn tab_chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> bool {
+pub fn tab_chip_over(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool, slid: bool) -> bool {
     if !crate::ui::mono_icons() {
         return chip(ui, r, label, icon, on);
     }
@@ -524,7 +702,8 @@ pub fn tab_chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool)
     if a < 0.99 {
         ui.p.fill_rounded(rr, rr.h * 0.5, Color::white(0.05 * h * (1.0 - a)));
     }
-    if a > 0.01 {
+    // `slid`: the caller draws one pill that slides to the chosen chip, so no fill here
+    if a > 0.01 && !slid {
         ui.p.fill_rounded(rr, rr.h * 0.5, Color::white((0.10 + 0.04 * h) * a));
     }
     ui.glow(rr, rr.h * 0.5);
@@ -616,6 +795,11 @@ pub fn meter(ui: &mut Ui, r: Rect, frac: f32, color: Color) {
 /// Sideways scrolling for a row of cards: the wheel over `area` moves it (only when there is
 /// something to scroll, so the wheel otherwise still turns the page). Returns the offset.
 pub fn scroll_x(ui: &mut Ui, area: Rect, content_w: f32, tag: &str) -> f32 {
+    ROW.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0 = area;
+        r.1.clear();
+    });
     let key = gkey(tag, 0);
     let max = (content_w - area.w).max(0.0);
     let mut target = SCROLL.with(|s| s.borrow().get(&key).copied().unwrap_or(0.0)).clamp(0.0, max);
@@ -701,5 +885,65 @@ pub fn hello_stage(name: &str) -> (f32, f32) {
         (290.0, 150.0)
     } else {
         ((180.0 + name.chars().count() as f32 * 13.0).clamp(310.0, 470.0), 150.0)
+    }
+}
+
+/// The word on a file's badge: its extension (PNG, MP4, HTML...), FILE when there is none or it is long.
+pub fn badge_label(path: &str, dir: bool) -> String {
+    if dir {
+        return "FOLDER".to_string();
+    }
+    let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty() && (1..=4).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            ext.to_ascii_uppercase()
+        }
+        _ => "FILE".to_string(),
+    }
+}
+
+/// A file or folder that is not an app: a black box with a word in it.
+pub fn file_badge(ui: &mut Ui, r: Rect, label: &str) {
+    let rad = r.w.min(r.h) * 0.27;
+    ui.p.fill_rounded(r, rad, Color::black(1.0));
+    ui.p.stroke_rounded(r.inset(0.5), rad - 0.5, 1.0, Color::white(0.2));
+    let k = match label.chars().count() {
+        0..=3 => 0.36,
+        4 => 0.3,
+        _ => 0.235,
+    };
+    ui.p.text(label, r, &TextStyle::new(r.w.min(r.h) * k, Color::white(0.94)).semibold().center());
+}
+
+thread_local! {
+    /// The sideways row being drawn: its visible area and the cards put in it this frame.
+    static ROW: RefCell<(Rect, Vec<Rect>)> = RefCell::new((Rect::new(0.0, 0.0, 0.0, 0.0), Vec::new()));
+}
+
+/// Dims the part of a card that is cut off at either end of its sideways row: only the cards that
+/// run out of view fade, and the nearer a bit of one is to the edge the dimmer it is. Call it after
+/// the cards, inside the row's clip.
+pub fn fade_cut_cards(ui: &mut Ui) {
+    let (area, cards) = ROW.with(|r| {
+        let r = r.borrow();
+        (r.0, r.1.clone())
+    });
+    let fw = 78.0_f32.min(area.w * 0.3);
+    let black = Color::rgba(0.0, 0.0, 0.0, 1.0);
+    for c in cards {
+        if c.right() > area.right() + 0.5 && c.x < area.right() {
+            let z0 = area.right() - fw;
+            let x0 = c.x.max(z0);
+            let pts = [(x0, c.y), (area.right(), c.y), (area.right(), c.bottom()), (x0, c.bottom())];
+            ui.p.fill_gradient_poly(&pts, &[(0.0, black.with_a(0.0)), (1.0, black.with_a(0.92))], z0, area.right());
+        }
+        if c.x < area.x - 0.5 && c.right() > area.x {
+            let z1 = area.x + fw;
+            let x1 = c.right().min(z1);
+            let pts = [(area.x, c.y), (x1, c.y), (x1, c.bottom()), (area.x, c.bottom())];
+            ui.p.fill_gradient_poly(&pts, &[(0.0, black.with_a(0.92)), (1.0, black.with_a(0.0))], area.x, z1);
+        }
     }
 }

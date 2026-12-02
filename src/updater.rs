@@ -46,7 +46,10 @@ pub fn install(url: &str, bus: &Bus) {
 /// Older configs still name the repos this app was forked from; they all mean this project's.
 fn canonical(repo: &str) -> String {
     let r = repo.trim();
-    if r.eq_ignore_ascii_case("shreyasb1119-arch/Notch") || r.eq_ignore_ascii_case("eigenes/DynamicNotch") || r.is_empty() {
+    if r.eq_ignore_ascii_case("shreyasb1119-arch/Notch")
+        || r.eq_ignore_ascii_case("eigenes/DynamicNotch")
+        || r.is_empty()
+    {
         "TonyB1119-arch/Notch".to_string()
     } else {
         r.to_string()
@@ -63,6 +66,11 @@ pub fn tidy() {
 
 fn headers() -> [(&'static str, String); 2] {
     [("Accept", "application/vnd.github+json".to_string()), ("User-Agent", "DynamicNotch".to_string())]
+}
+
+/// Headers for downloading the program file itself.
+fn download_headers() -> [(&'static str, String); 2] {
+    [("Accept", "application/octet-stream".to_string()), ("User-Agent", "DynamicNotch".to_string())]
 }
 
 fn run_check(repo: &str) -> Msg {
@@ -139,22 +147,29 @@ fn download(url: &str, path: &std::path::Path) -> Result<(), String> {
     let mut total = 0usize;
     let mut first = [0u8; 2];
     let mut write_ok = true;
-    let result =
-        http::request("GET", url, &headers(), &[], Timeouts(10_000, 15_000, 30_000, 300_000), &cancel, |chunk| {
+    let result = http::request(
+        "GET",
+        url,
+        &download_headers(),
+        &[],
+        Timeouts(10_000, 15_000, 30_000, 300_000),
+        &cancel,
+        |chunk| {
             if total == 0 && chunk.len() >= 2 {
                 first = [chunk[0], chunk[1]];
             }
             total += chunk.len();
             write_ok = file.write_all(chunk).is_ok();
             write_ok
-        });
+        },
+    );
     drop(file);
     let ok = matches!(result, Ok(200)) && write_ok && total >= 100_000 && &first == b"MZ";
     if !ok {
         let _ = std::fs::remove_file(path);
         return Err(match result {
             Err(e) => e,
-            _ => "The download didn't look right".to_string(),
+            Ok(code) => format!("The download didn't look right (HTTP {code}, {total} bytes)"),
         });
     }
     Ok(())
