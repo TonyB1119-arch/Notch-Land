@@ -2659,6 +2659,7 @@ impl MenuBar {
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
         TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
+        crate::glasscap::set_one_pass(self.cfg.glass_shader);
         crate::glasscap::set_lite(self.cfg.glass_lite);
         // (a panel or a pop-up open: its glass shows the desktop widgets)
         crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());

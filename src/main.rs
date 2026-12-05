@@ -17,6 +17,7 @@ mod dock;
 mod genie;
 mod gfx;
 mod glasscap;
+mod glassfx;
 mod haptic;
 mod host;
 mod hotkeys;

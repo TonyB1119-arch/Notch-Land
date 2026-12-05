@@ -138,6 +138,8 @@ struct Gpu {
     hp_b: ID2D1Effect,
     lum: ID2D1Effect,
     out: ID2D1Image,
+    /// The one-pass shader and its picture (None when this PC cannot make it: Direct2D's own effects are used).
+    one: Option<(ID2D1Effect, ID2D1Image)>,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
     target: ID2D1Bitmap1,
@@ -325,6 +327,17 @@ static TAHOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 pub fn set_tahoe(on: bool) {
     if TAHOE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Settings -> Glass -> "Glass: one-pass shader": the live glass drawn by one small shader (much less work for the graphics card),
+/// or by Direct2D's own effects one after another as before. Either way it looks the same.
+static ONE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns the one-pass shader on or off.
+pub fn set_one_pass(on: bool) {
+    if ONE_PASS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
         REDO.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1017,6 +1030,12 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         frosted.SetInput(1, &frost_img, true);
         fade.SetInput(0, &output(&frosted)?, true);
         let out = output(&fade)?;
+        // (the one-pass shader: the same picture from one small program on the graphics card, when this PC can make it)
+        let one = crate::glassfx::make(&d2d, &dc).and_then(|fx| {
+            fx.SetInput(0, &blurred, true);
+            fx.SetInput(2, &frost_img, true);
+            output(&fx).ok().map(|o| (fx, o))
+        });
         // an empty first frame, so nothing old shows before the first capture
         let buf: IDXGISurface = swapchain.GetBuffer(0)?;
         let target = dc.CreateBitmapFromDxgiSurface(
@@ -1054,6 +1073,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 hp_b,
                 lum,
                 out,
+                one,
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -1604,6 +1624,12 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                 // (lighter mode: the one bend takes the middle colour's strength)
                 let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
                 let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * k));
+            }
+            // (the one-pass shader: the same three bends, or the one)
+            let one = gpu.one.as_ref().filter(|_| ONE_PASS.load(std::sync::atomic::Ordering::Relaxed));
+            if let Some((fx, _)) = one {
+                let s = |k: f32| m_scale * mk * (1.0 + split() * k);
+                crate::glassfx::set_scales_on(fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite);
             } // the same single piece as last frame: the effects are already set up for it
             if !(single && gpu.last.get() == *id) {
                 let Some(m) = pieces.values().filter_map(|p| p.maps.as_ref()).find(|m| m.crop.as_raw() as usize == *id)
@@ -1619,9 +1645,17 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                     b.SetInput(1, &m.disp, true);
                 }
                 gpu.fade.SetInput(1, &m.mask, true);
+                if let Some((fx, _)) = gpu.one.as_ref() {
+                    fx.SetInput(1, &m.disp, true);
+                    fx.SetInput(3, &m.mask, true);
+                }
                 gpu.last.set(if single { *id } else { 0 });
             }
-            dc.DrawImage(&gpu.out, Some(at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            let img = match one {
+                Some((_, o)) => o,
+                None => &gpu.out,
+            };
+            dc.DrawImage(img, Some(at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         }
         let drawn = dc.EndDraw(None, None);
         dc.SetTarget(None);

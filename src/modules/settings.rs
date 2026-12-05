@@ -421,7 +421,7 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 50.5,
+        9 => 51.5,
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
@@ -438,7 +438,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 63] = [
+const DOCK_MAP: [(u8, u8); 64] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -502,6 +502,7 @@ const DOCK_MAP: [(u8, u8); 63] = [
     (3, 13),
     (3, 14),
     (3, 15),
+    (3, 16),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2045,6 +2046,14 @@ impl Settings {
             self.cfg.appearance.full_power,
             "appearance",
             "full_power",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 63, page),
+            "Glass: one-pass shader (much lighter on the graphics card, same look; off: the old way)",
+            self.cfg.menubar.glass_shader,
+            "menubar",
+            "glass_shader",
         );
     }
     fn glass(&mut self, ui: &mut Ui, body: Rect) {

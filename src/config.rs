@@ -791,6 +791,8 @@ pub struct MenubarCfg {
     /// The macOS 26 look, on top of the thick look: a rainbow at the edges, a brighter double rim, a lighter, milkier body and
     /// a slightly wider bend (off: the look before).
     pub tahoe_glass: bool,
+    /// The live glass drawn by one small shader on the graphics card (much lighter; off: Direct2D's own effects, as before).
+    pub glass_shader: bool,
     /// Liquid glass on the bar, its panels, the launcher, the dock and the pop-ups (off: plain blur; the desktop widgets
     /// keep theirs either way).
     pub liquid_glass: bool,
@@ -818,6 +820,7 @@ impl Default for MenubarCfg {
             clear_glass: true,
             thick_glass: true,
             tahoe_glass: true,
+            glass_shader: true,
             liquid_glass: true,
             glass_lite: true,
             corner_tl: "off".into(),

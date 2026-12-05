@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-notch"
-version = "3.0.536"
+version = "3.0.537"
 edition = "2021"
 description = "A MacBook-style dynamic notch / desktop island for Windows"
 license = "MIT"
@@ -60,7 +60,7 @@ features = [
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc","Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
