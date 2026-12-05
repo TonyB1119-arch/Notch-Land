@@ -13,7 +13,7 @@ jobs:
     outputs:
       n: ${{ steps.ver.outputs.n }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Apply the patches
         run: python3 tools/apply_patches.py
       - name: Next version
@@ -37,7 +37,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref_name }}
       - uses: Swatinem/rust-cache@v2
