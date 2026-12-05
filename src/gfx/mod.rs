@@ -171,6 +171,8 @@ pub enum Font {
     Script,
     /// The hello's font: `[greeting] font` when set (see `set_hello_font`).
     Hello,
+    /// The Glass clock widget's font (see `set_clock_font`).
+    Clock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,6 +221,10 @@ impl TextStyle {
     }
     pub fn script(mut self) -> Self {
         self.font = Font::Script;
+        self
+    }
+    pub fn clock_font(mut self) -> Self {
+        self.font = Font::Clock;
         self
     }
     pub fn center(mut self) -> Self {
@@ -443,7 +449,11 @@ impl Res {
         if !(1.0..2000.0).contains(&size) {
             return None;
         }
-        let family = if font == Font::Hello { hello_font_hash() } else { 0 };
+        let family = match font {
+            Font::Hello => hello_font_hash(),
+            Font::Clock => clock_font_hash(),
+            _ => 0,
+        };
         let key = FmtKey { font, family, size_x100: (size * 100.0) as u32, weight };
         if let std::collections::hash_map::Entry::Vacant(e) = self.formats.entry(key) {
             let fmt = unsafe { Self::create_format(gfx, font, size, weight) }?;
@@ -465,6 +475,14 @@ impl Res {
                     hello = HELLO_FONT.lock().map(|g| g.clone()).unwrap_or_default();
                     if hello.is_empty() {
                         &gfx.fonts.script
+                    } else {
+                        &hello
+                    }
+                }
+                Font::Clock => {
+                    hello = CLOCK_FONT.lock().map(|g| g.clone()).unwrap_or_default();
+                    if hello.is_empty() {
+                        &gfx.fonts.display
                     } else {
                         &hello
                     }
@@ -498,6 +516,22 @@ pub fn set_hello_font(name: &str) {
             *g = w;
         }
     }
+}
+
+static CLOCK_FONT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// Choose the family `Font::Clock` text is drawn with (empty: the display font).
+pub fn set_clock_font(name: &str) {
+    let w = wide(name);
+    if let Ok(mut g) = CLOCK_FONT.lock() {
+        if *g != w {
+            *g = w;
+        }
+    }
+}
+
+fn clock_font_hash() -> u64 {
+    CLOCK_FONT.lock().map(|g| g.iter().fold(11u64, |h, c| h.wrapping_mul(31).wrapping_add(*c as u64))).unwrap_or(0)
 }
 
 fn hello_font_hash() -> u64 {
@@ -1054,7 +1088,11 @@ impl<'a> Painter<'a> {
                 len: s.len() as u32,
                 fmt: FmtKey {
                     font: style.font,
-                    family: if style.font == Font::Hello { hello_font_hash() } else { 0 },
+                    family: match style.font {
+                        Font::Hello => hello_font_hash(),
+                        Font::Clock => clock_font_hash(),
+                        _ => 0,
+                    },
                     size_x100: (style.size * 100.0) as u32,
                     weight: style.weight,
                 },
@@ -1097,7 +1135,7 @@ impl<'a> Painter<'a> {
             } else {
                 let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             }
-            if matches!(style.font, Font::Display | Font::Mono) {
+            if matches!(style.font, Font::Display | Font::Mono | Font::Clock) {
                 if let Some(t) = &self.res.tnum {
                     let _ = layout.SetTypography(t, DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 });
                 }
@@ -2179,6 +2217,87 @@ impl<'a> Painter<'a> {
         if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma, area) {
             self.text(s, r, style);
         }
+    }
+
+    /// Text as glass lettering: a clear body with only a faint white in it, a bright rim just inside its upper left edges and a
+    /// dimmer one inside its lower right edges (`rim` is how wide, in logical px; `body` how white the body is, 0 - 1). It is made
+    /// in the spare pictures, so false comes back when they cannot be (the text is then to be drawn plainly).
+    pub fn glass_text(&mut self, s: &str, r: Rect, style: &TextStyle, rim: f32, body: f32) -> bool {
+        if s.is_empty() || style.color.a * self.alpha <= 0.001 {
+            return true;
+        }
+        let sc2 = self.scale;
+        let m = (rim + 2.0).ceil();
+        let reg = Rect::new(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m);
+        let w = ((reg.w * sc2).ceil() as u32 + 2).clamp(2, 2048);
+        let h = ((reg.h * sc2).ceil() as u32 + 2).clamp(2, 2048);
+        let dc2 = self.res.dc.clone();
+        if !self.res.tb.as_ref().is_some_and(|t| t.0 >= w && t.1 >= h) {
+            let (cw, ch) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+            let (Some(a), Some(b)) = (tb_bitmap(&dc2, cw, ch), tb_bitmap(&dc2, cw, ch)) else { return false };
+            self.res.tb = Some((cw, ch, a, b));
+        }
+        let Some((_, _, a, b)) = self.res.tb.clone() else { return false };
+        let none = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        let ident = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
+        unsafe {
+            // the text, in white, in the first spare picture
+            dc2.SetTarget(&a);
+            dc2.BeginDraw();
+            dc2.Clear(Some(&none));
+            {
+                let mut p = Painter::new(dc2.clone(), self.gfx, &mut *self.res, sc2, -reg.x * sc2, -reg.y * sc2);
+                p.text(s, r, &TextStyle { color: Color::white(1.0), ..*style });
+            }
+            let ok = dc2.EndDraw(None, None).is_ok();
+            dc2.SetTarget(None);
+            if !ok {
+                return false;
+            }
+        }
+        let (Ok(ab), Ok(bb)) = (a.cast::<ID2D1Bitmap>(), b.cast::<ID2D1Bitmap>()) else { return false };
+        let o = (rim * sc2).round().max(1.0);
+        // the second spare picture: the text with itself, pushed (dx, dy), taken out: what is left is a rim on the other side
+        let rim_at = |dx: f32, dy: f32| -> bool {
+            unsafe {
+                dc2.SetTarget(&b);
+                dc2.SetTransform(&ident);
+                dc2.BeginDraw();
+                dc2.Clear(Some(&none));
+                dc2.DrawImage(
+                    &a,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                dc2.DrawImage(
+                    &a,
+                    Some(&Vector2 { X: dx, Y: dy }),
+                    None,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_DESTINATION_OUT,
+                );
+                let ok = dc2.EndDraw(None, None).is_ok();
+                dc2.SetTarget(None);
+                ok
+            }
+        };
+        let dest =
+            D2D_RECT_F { left: reg.x, top: reg.y, right: reg.x + w as f32 / sc2, bottom: reg.y + h as f32 / sc2 };
+        let src = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+        let a0 = self.alpha * style.color.a;
+        unsafe {
+            self.dc.DrawBitmap(&ab, Some(&dest), a0 * body, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+        }
+        for (dx, dy, k) in [(o, o, 0.95f32), (-o, -o, 0.40)] {
+            if rim_at(dx, dy) {
+                unsafe {
+                    self.dc.DrawBitmap(&bb, Some(&dest), a0 * k, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                }
+            }
+        }
+        true
     }
 
     fn blur_text(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32, area: Rect) -> bool {

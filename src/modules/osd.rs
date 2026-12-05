@@ -41,7 +41,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_I4, VT_LPWSTR, VT_UI1, VT_UI4};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN,
@@ -817,42 +817,97 @@ unsafe fn device_name(dev: &IMMDevice) -> String {
 // Brightness worker
 // ---------------------------------------------------------------------------
 
+/// A reason to connect to WMI again (the PC woke up or was unlocked): the watcher notices it within a few seconds.
+static RECONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The watcher's thread, so that a wake-up can end its wait at once.
+static WATCHER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// The PC woke up from sleep or was unlocked. WMI's event subscriptions do not always survive that (the brightness pop-up
+/// then stopped and Windows' own came back), so the brightness watcher connects again.
+pub fn resumed() {
+    RECONNECT.store(true, Ordering::Relaxed);
+    if let Some(t) = WATCHER.get() {
+        t.unpark();
+    }
+}
+
+/// Watches the brightness for as long as the app runs. WMI's events can stop (the service restarts, the PC sleeps and wakes,
+/// the connection is dropped), so it never gives up: when a watch ends or fails it connects again (after 2 s, then 4, 8 ...
+/// up to 10 minutes while it keeps failing), and it also connects again when the PC wakes up, on unlock and every 20 minutes.
 fn brightness_worker(bus: Bus) {
-    let run = || -> windows::core::Result<()> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
-            let empty = BSTR::new();
-            let svc = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &empty, &empty, &empty, 0, &empty, None)?;
-            CoSetProxyBlanket(
-                &svc,
-                10, // RPC_C_AUTHN_WINNT
-                0,  // RPC_C_AUTHZ_NONE
-                PCWSTR::null(),
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-            )?;
-            let events = svc.ExecNotificationQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from("SELECT * FROM WmiMonitorBrightnessEvent"),
-                WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY,
-                None,
-            )?;
-            loop {
-                let mut objs: [Option<IWbemClassObject>; 1] = [None];
-                let mut n = 0u32;
-                events.Next(WBEM_INFINITE, &mut objs, &mut n).ok()?;
-                if let Some(b) = objs[0].take().and_then(|o| read_int(&o, w!("Brightness"))) {
-                    bus.to_module(ID, OsdMsg::Brightness(b.min(100) as u8));
-                    flyout::suppress();
+    let _ = WATCHER.set(std::thread::current());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut wait = 2u64;
+    loop {
+        let began = std::time::Instant::now();
+        let failed = match watch_brightness(&bus) {
+            Ok(()) => {
+                wait = 2;
+                false
+            }
+            Err(e) => {
+                // (a watch that ran for a while was working: the back-off starts again)
+                if began.elapsed().as_secs() > 120 {
+                    wait = 2;
                 }
+                crate::log!("osd: brightness events unavailable ({e}); trying again in {wait} s");
+                true
+            }
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || RECONNECT.swap(false, Ordering::Relaxed) {
+                break;
+            }
+            std::thread::park_timeout(left);
+        }
+        if failed {
+            wait = (wait * 2).min(600);
+        }
+    }
+}
+
+/// One watch: connects to WMI and passes on each brightness change, until the PC wakes up or is unlocked, 20 minutes have
+/// passed, or WMI fails.
+fn watch_brightness(bus: &Bus) -> windows::core::Result<()> {
+    unsafe {
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+        let empty = BSTR::new();
+        let svc = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &empty, &empty, &empty, 0, &empty, None)?;
+        CoSetProxyBlanket(
+            &svc,
+            10, // RPC_C_AUTHN_WINNT
+            0,  // RPC_C_AUTHZ_NONE
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )?;
+        let events = svc.ExecNotificationQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from("SELECT * FROM WmiMonitorBrightnessEvent"),
+            WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY,
+            None,
+        )?;
+        crate::log!("osd: brightness watcher connected");
+        let started = std::time::Instant::now();
+        loop {
+            if RECONNECT.swap(false, Ordering::Relaxed) || started.elapsed().as_secs() > 20 * 60 {
+                return Ok(());
+            }
+            let mut objs: [Option<IWbemClassObject>; 1] = [None];
+            let mut n = 0u32;
+            // (a few seconds at a time, so that a wake-up is noticed)
+            events.Next(4000, &mut objs, &mut n).ok()?;
+            if let Some(b) = objs[0].take().and_then(|o| read_int(&o, w!("Brightness"))) {
+                bus.to_module(ID, OsdMsg::Brightness(b.min(100) as u8));
+                flyout::suppress();
             }
         }
-    };
-    if let Err(e) = run() {
-        crate::log!("osd: brightness events unavailable: {e}");
     }
 }
 

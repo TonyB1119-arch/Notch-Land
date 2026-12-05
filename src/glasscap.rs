@@ -178,6 +178,7 @@ thread_local! {
     static UNUSED: Cell<Option<Instant>> = const { Cell::new(None) };
     static FAILED: Cell<bool> = const { Cell::new(false) };
     static ORIGIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static DISPLAY_TIMER: Cell<usize> = const { Cell::new(0) };
     /// Each window with glass (by its root visual): its window.
     static ROOTS: RefCell<HashMap<usize, isize>> = RefCell::new(HashMap::new());
     /// The windows already left out of screen captures.
@@ -317,6 +318,17 @@ pub fn set_thick_glass(on: bool) {
     }
 }
 
+/// The macOS 26 look (Settings -> Glass): a stronger rainbow at the edges (also in lighter mode) and a slightly wider bend.
+static TAHOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns the macOS 26 look on or off (the shapes are made again when it changes).
+pub fn set_tahoe(on: bool) {
+    if TAHOE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Lighter mode: what moves behind the glass is redrawn about 60 times a second, one bend instead of three (no colour
 /// fringe), and the frost worked out at half the detail.
 static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -382,7 +394,10 @@ fn stretch_q() -> i32 {
 
 /// How far apart the three colours bend (0.08 at the strongest setting).
 fn split() -> f32 {
-    0.08 * f32::from_bits(FRINGE_K.load(std::sync::atomic::Ordering::Relaxed))
+    let f = f32::from_bits(FRINGE_K.load(std::sync::atomic::Ordering::Relaxed));
+    // (the macOS 26 look: a clear rainbow at the edges, whatever the setting)
+    let f = if TAHOE.load(std::sync::atomic::Ordering::Relaxed) { f.max(0.9) } else { f };
+    0.08 * f
 }
 
 /// Settings (Apple's Liquid Glass): how much the live glass blurs (x the usual), the tint's hue (degrees) and strength (0 =
@@ -405,6 +420,39 @@ pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, follow: boo
     JELLY_K.store(ok(jelly, 0.0, 2.0, 1.0).to_bits(), Relaxed);
     LIGHT_FOLLOW.store(follow, Relaxed);
     MATERIALIZE.store(materialize, Relaxed);
+}
+
+/// Pieces of glass with a look of their own (a desktop widget's tint and saturation): the window, then the tint's hue (degrees),
+/// its strength (0 - 1) and the colour saturation.
+static LOOKS: Mutex<Vec<(isize, [f32; 3])>> = Mutex::new(Vec::new());
+
+/// Gives the glass of a window a look of its own (`None`: the settings' look again). The glass is drawn again when it changed.
+pub fn set_window_look(hwnd: isize, look: Option<[f32; 3]>) {
+    let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+    let look = look.map(|l| [ok(l[0], 0.0, 360.0, 210.0), ok(l[1], 0.0, 1.0, 0.0), ok(l[2], 0.0, 3.0, 1.8)]);
+    let changed = {
+        let mut g = LOOKS.lock().unwrap_or_else(|p| p.into_inner());
+        let at = g.iter().position(|e| e.0 == hwnd);
+        match (at, look) {
+            (Some(i), Some(l)) if g[i].1 == l => false,
+            (Some(i), Some(l)) => {
+                g[i].1 = l;
+                true
+            }
+            (Some(i), None) => {
+                g.remove(i);
+                true
+            }
+            (None, Some(l)) => {
+                g.push((hwnd, l));
+                true
+            }
+            (None, None) => false,
+        }
+    };
+    if changed {
+        moved();
+    }
 }
 
 /// How much glass swells when it is pressed (1 = as designed, 0 = not at all).
@@ -462,11 +510,9 @@ fn frost_bytes(on: bool) -> Vec<u8> {
     mx.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn look_bytes(s: f32) -> Vec<u8> {
-    use std::sync::atomic::Ordering::Relaxed;
+fn look_bytes(s: f32, hue: f32, k: f32) -> Vec<u8> {
     let (lr, lg, lb) = (0.2126f32, 0.7152f32, 0.0722f32);
-    let k = f32::from_bits(TINT_K.load(Relaxed)).clamp(0.0, 1.0);
-    let hue = f32::from_bits(TINT_HUE.load(Relaxed));
+    let k = k.clamp(0.0, 1.0);
     // the tint (a vivid colour of that hue) and how much brighter it must be to keep the brightness behind it
     let h6 = (hue.rem_euclid(360.0)) / 60.0;
     let x = 1.0 - (h6 % 2.0 - 1.0).abs();
@@ -578,7 +624,9 @@ fn glass_redraw() {
         apply_pending(s);
         let Shared { gpu, pieces } = s;
         let Some(gpu) = gpu.as_ref() else { continue };
-        let _ = draw(gpu, pieces, None);
+        if let Err(e) = draw(gpu, pieces, None) {
+            note_lost(&e);
+        }
     }
 }
 
@@ -1092,9 +1140,14 @@ fn on_frame() {
     // second: what is behind them rarely changes that fast, and drawing every piece for each picture kept the graphics
     // card busy while the launcher, the notch or the dock moved; glass that moves is still drawn at once)
     let since = clock_ms().saturating_sub(LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed));
-    let busy = pieces.len() > 8 && since < 25;
+    let busy = if crate::pacer::full_power() { pieces.len() > 8 && since < 25 } else { pieces.len() > 4 && since < 33 };
     // (lighter mode: what moves behind the glass is redrawn about 60 times a second, not at the screen's full rate)
-    let capped = LITE.load(std::sync::atomic::Ordering::Relaxed) && !changed && since < 12;
+    // (the power saver: about 45 times a second behind still glass)
+    let capped = if crate::pacer::full_power() {
+        LITE.load(std::sync::atomic::Ordering::Relaxed) && !changed && since < 12
+    } else {
+        !changed && since < 22
+    };
     if busy || capped {
         // (the picture is kept, and drawn a moment later if no newer one comes, so the glass never lags behind)
         keep_frame(gpu, &frame);
@@ -1103,7 +1156,9 @@ fn on_frame() {
         *w = true;
         WAKE_CV.notify_one();
     } else {
-        let _ = draw(gpu, pieces, Some(&frame));
+        if let Err(e) = draw(gpu, pieces, Some(&frame)) {
+            note_lost(&e);
+        }
         LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
     }
     let _ = frame.Close();
@@ -1392,7 +1447,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
-        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 5])> = Vec::with_capacity(pieces.len());
+        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 7])> = Vec::with_capacity(pieces.len());
         let mut began = false;
         // (where each piece looks, for the next picture's check; and one edge brush per picture, not one per piece)
         let mut areas: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pieces.len());
@@ -1487,7 +1542,22 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             }
             dc.DrawBitmap(src, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&from), None);
             let frost = f32::from(u8::from(frost_on(p.style)));
-            jobs.push((*pk, Vector2 { X: x, Y: y }, m.crop.as_raw() as usize, [m.blur, m.sat, m.scale, p.op, frost]));
+            // (a piece with a look of its own: its tint and saturation; else the settings')
+            let own = LOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == p.hwnd).map(|e| e.1);
+            let (t_hue, t_k, t_sat) = match own {
+                Some(l) => (l[0], l[1], l[2]),
+                None => (
+                    f32::from_bits(TINT_HUE.load(std::sync::atomic::Ordering::Relaxed)),
+                    f32::from_bits(TINT_K.load(std::sync::atomic::Ordering::Relaxed)),
+                    m.sat,
+                ),
+            };
+            jobs.push((
+                *pk,
+                Vector2 { X: x, Y: y },
+                m.crop.as_raw() as usize,
+                [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k],
+            ));
             if p.hwnd == probe_hwnd {
                 let area = (s1.2 - s1.0) * (s1.3 - s1.1);
                 if probe_from.map_or(true, |f| area > f.0) {
@@ -1512,7 +1582,10 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         dc.SetTarget(&gpu.target);
         dc.Clear(Some(&CLEAR));
         jobs.sort_by_key(|j| j.0);
-        let lite = LITE.load(std::sync::atomic::Ordering::Relaxed);
+        // (the macOS 26 look keeps its three bends, the rainbow, in lighter mode too)
+        // (the power saver: one bend; the macOS 26 rim draws its rainbow itself)
+        let lite = LITE.load(std::sync::atomic::Ordering::Relaxed)
+            && !(TAHOE.load(std::sync::atomic::Ordering::Relaxed) && crate::pacer::full_power());
         if gpu.lite.get() != lite {
             gpu.frosted.SetInput(0, if lite { &gpu.bend0_img } else { &gpu.sum_img }, true);
             gpu.fscale.SetInput(0, if lite { &gpu.frost_lo } else { &gpu.frost_hi }, true);
@@ -1520,12 +1593,12 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         }
         let single = jobs.len() == 1;
         for (_, at, id, nums) in &jobs {
-            let [m_blur, m_sat, m_scale, m_op, m_frost] = *nums;
+            let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k] = *nums;
             let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
             let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
             // (the light blur under a fading piece is never stronger than the piece's own)
             let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
-            let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat));
+            let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat, m_hue, m_k));
             let mk = mat_factor(m_op);
             for (ch, b) in gpu.bends.iter().enumerate() {
                 // (lighter mode: the one bend takes the middle colour's strength)
@@ -1635,7 +1708,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
         } else {
             cap
         };
-        cap.min(w.min(h) * 0.40).max(1.0)
+        // (the macOS 26 look: a fifth wider, a deeper lens)
+        let cap = if TAHOE.load(std::sync::atomic::Ordering::Relaxed) { cap * 1.2 } else { cap };
+        cap.min(w.min(h) * 0.42).max(1.0)
     } else {
         band
     };
@@ -1931,8 +2006,151 @@ fn rim(k: f32) -> f32 {
     (1.0 - (1.0 - x * x).max(0.0).sqrt()) / top
 }
 
+/// A screen was plugged in or out, or the main screen's resolution or scale changed, or the PC woke up: the live picture is
+/// made again for the main screen as it is now, a moment later (Windows sends several of these in a row). The glass windows
+/// keep showing it: the same live picture, only its capture and its size are new. Before, the glass stayed broken until the
+/// app was restarted.
+pub fn display_changed() {
+    FAILED.with(|f| f.set(false));
+    let t = DISPLAY_TIMER.with(|t| t.get());
+    unsafe {
+        if t != 0 {
+            let _ = KillTimer(None, t);
+        }
+        let id = SetTimer(None, 0, 800, Some(display_settled));
+        DISPLAY_TIMER.with(|c| c.set(id));
+    }
+}
+
+unsafe extern "system" fn display_settled(_h: HWND, _m: u32, _id: usize, _t: u32) {
+    let t = DISPLAY_TIMER.with(|t| t.replace(0));
+    if t != 0 {
+        let _ = KillTimer(None, t);
+    }
+    if !running() {
+        return;
+    }
+    match rebuild_capture() {
+        Ok(()) => crate::log!("glass bend: the screens changed; the live picture follows them"),
+        Err(e) => {
+            crate::log!("glass bend: the screens changed and the live picture could not follow ({e}); it starts again");
+            stop_capture();
+        }
+    }
+    REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    flush();
+}
+
+/// The capture made again for the main screen as it is now, on the same graphics card, into the same live picture (made the
+/// new screen's size).
+fn rebuild_capture() -> Result<()> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let m = mi.rcMonitor;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = interop.CreateForMonitor(mon)?;
+        let small =
+            (((m.right - m.left) as f32 / DOWN).ceil().max(1.0), ((m.bottom - m.top) as f32 / DOWN).ceil().max(1.0));
+        let (pool, session) = {
+            let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(s) = g.as_mut() else { return Err(fail()) };
+            for p in s.pieces.values_mut() {
+                p.maps = None;
+            }
+            let Some(gpu) = s.gpu.as_mut() else { return Err(fail()) };
+            let _ = gpu.session.Close();
+            let _ = gpu.pool.Close();
+            let dxgi: IDXGIDevice = gpu.swapchain.GetDevice()?;
+            let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                1,
+                item.Size()?,
+            )?;
+            let session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            let _ = session.SetIsBorderRequired(false);
+            DIRTY_OK.store(
+                session
+                    .SetDirtyRegionMode(windows::Graphics::Capture::GraphicsCaptureDirtyRegionMode::ReportOnly)
+                    .is_ok(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            // the live picture at the new size (its buffer is let go first, then taken again)
+            gpu.dc.SetTarget(None);
+            *gpu.shot.borrow_mut() = None;
+            *gpu.still.borrow_mut() = None;
+            gpu.last.set(0);
+            let spare = gpu.dc.CreateBitmap(
+                D2D_SIZE_U { width: 1, height: 1 },
+                None,
+                0,
+                &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET),
+            )?;
+            drop(std::mem::replace(&mut gpu.target, spare));
+            gpu.swapchain.ResizeBuffers(
+                0,
+                small.0 as u32,
+                small.1 as u32,
+                DXGI_FORMAT_UNKNOWN,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+            )?;
+            let buf: IDXGISurface = gpu.swapchain.GetBuffer(0)?;
+            gpu.target = gpu.dc.CreateBitmapFromDxgiSurface(
+                &buf,
+                Some(&props(
+                    D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                )),
+            )?;
+            gpu.dc.SetTarget(&gpu.target);
+            gpu.dc.BeginDraw();
+            gpu.dc.Clear(Some(&CLEAR));
+            let drawn = gpu.dc.EndDraw(None, None);
+            gpu.dc.SetTarget(None);
+            drawn?;
+            let _ = gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            gpu._item = item;
+            gpu.pool = pool.clone();
+            gpu.session = session.clone();
+            gpu.origin = (m.left, m.top);
+            (pool, session)
+        };
+        ORIGIN.with(|o| o.set((m.left, m.top)));
+        pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(|_, _| {
+            on_frame();
+            Ok(())
+        }))?;
+        session.StartCapture()?;
+        Ok(())
+    }
+}
+
+/// The graphics card was reset or went away (it happens when a screen is plugged in, or the driver updates): the capture is
+/// started again on the main thread's next check.
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_lost(e: &windows::core::Error) {
+    // (D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG)
+    let c = e.code().0 as u32;
+    if matches!(c, 0x8899_000C | 0x887A_0005 | 0x887A_0007 | 0x887A_0006) {
+        LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Still wanted? (a window that shows has bent glass) It stops a second after it is not.
 unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
+    // (the graphics card was reset: everything is made again on it, the glass windows pick the new picture up)
+    if LOST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        crate::log!("glass bend: the graphics card was reset; the live picture starts again");
+        stop_capture();
+        FAILED.with(|f| f.set(false));
+        return;
+    }
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),

@@ -6092,12 +6092,11 @@ impl Launcher {
             for i in 0..self.hits.len() {
                 let (path, name) = (self.hits[i].path.clone(), self.hits[i].name.clone());
                 if !self.icons.contains_key(&path) {
-                    if n >= 3 {
+                    if n >= 24 {
                         return true;
                     }
                     n += 1;
-                    let img = crate::dock::icon_for_path(&path, &name);
-                    self.icons.insert(path, img);
+                    super::want_load(&path.clone(), super::Load::Icon(path, name));
                 }
             }
         }
@@ -6137,12 +6136,11 @@ impl Launcher {
             if self.icons.contains_key(&key) {
                 continue;
             }
-            if loaded >= 2 {
+            if loaded >= 8 {
                 return true;
             }
             loaded += 1;
-            let img = dragdrop::thumbnail(&path, 128);
-            self.icons.insert(key, img);
+            super::want_load(&key, super::Load::Thumb(path, 128));
         }
         false
     }
@@ -7306,9 +7304,9 @@ impl Launcher {
             self.kick();
         }
         let more_icons = self.load_icons();
-        if self.sp_previews() || more_icons {
+        if self.sp_previews() || more_icons || super::loading() {
             unsafe {
-                SetTimer(Some(self.hwnd), T_ICON, 6, None);
+                SetTimer(Some(self.hwnd), T_ICON, 30, None);
             }
         }
         // this look is always the dark one

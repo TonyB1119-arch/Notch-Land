@@ -38,9 +38,10 @@ const T_SNAP: usize = 3;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 
 /// The widgets: (id, name, icon for Settings).
-pub const CHOICES: [(&str, &str, Icon); 13] = [
+pub const CHOICES: [(&str, &str, Icon); 14] = [
     ("clock", "Analog clock", Icon::Timer),
     ("digital", "Digital clock", Icon::Info),
+    ("glassclock", "Glass clock", Icon::Timer),
     ("calendar", "Up next", Icon::Grid),
     ("month", "Month", Icon::Grid),
     ("progress", "Day, month and year", Icon::Pulse),
@@ -61,6 +62,94 @@ pub fn dims(size: u8) -> (f32, f32) {
         1 => (334.0, 158.0),
         _ => (334.0, 334.0),
     }
+}
+
+/// The Glass clock's fonts: (id in the settings, name in Settings, family).
+pub const CLOCK_FONTS: [(&str, &str, &str); 6] = [
+    ("modern", "Modern", "Segoe UI Variable Display"),
+    ("din", "DIN", "Bahnschrift"),
+    ("soft", "Soft", "Corbel"),
+    ("serif", "Serif", "Georgia"),
+    ("mono", "Mono", "Consolas"),
+    ("script", "Script", "Segoe Script"),
+];
+
+/// The Glass clock as it is set (see `set_clock`).
+#[derive(Clone, Copy, PartialEq)]
+struct ClockLook {
+    font: u8,
+    weight: u16,
+    scale: f32,
+    h24: bool,
+    date: bool,
+    glass_digits: bool,
+    opacity: f32,
+    hue: f32,
+    tint: f32,
+    sat: f32,
+}
+
+static CLOCK: Mutex<ClockLook> = Mutex::new(ClockLook {
+    font: 0,
+    weight: 400,
+    scale: 1.0,
+    h24: true,
+    date: true,
+    glass_digits: true,
+    opacity: 0.25,
+    hue: 210.0,
+    tint: 0.0,
+    sat: 1.8,
+});
+/// Counts the changes of the Glass clock's settings, so its window knows to draw again.
+static CLOCK_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn clock_look() -> ClockLook {
+    *CLOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn clock_gen_now() -> u32 {
+    CLOCK_GEN.load(Ordering::Relaxed)
+}
+
+/// The Glass clock's settings, from the config (the next sync makes the window follow them).
+pub fn set_clock(c: &crate::config::DeskCfg) {
+    let fin = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+    let look = ClockLook {
+        font: CLOCK_FONTS.iter().position(|f| f.0 == c.clock_font).unwrap_or(0) as u8,
+        weight: fin(c.clock_weight, 100.0, 900.0, 400.0).round() as u16,
+        scale: fin(c.clock_scale, 0.5, 2.0, 1.0),
+        h24: c.clock_24h,
+        date: c.clock_date,
+        glass_digits: c.clock_glass_digits,
+        opacity: fin(c.clock_opacity, 0.0, 1.0, 0.25),
+        hue: fin(c.clock_tint_hue, 0.0, 360.0, 210.0),
+        tint: fin(c.clock_tint, 0.0, 1.0, 0.0),
+        sat: fin(c.clock_sat, 0.0, 3.0, 1.8),
+    };
+    let mut g = CLOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if *g != look {
+        *g = look;
+        CLOCK_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A widget's size in dips: the three sizes, or for the Glass clock its own (its size setting on top of them).
+pub fn dims_for(id: &str, size: u8) -> (f32, f32) {
+    if id == "glassclock" {
+        let c = clock_look();
+        let k = [0.72, 1.0, 1.45][size.min(2) as usize] * c.scale;
+        return (300.0 * k, (if c.date { 128.0 } else { 100.0 }) * k);
+    }
+    dims(size)
+}
+
+/// The corner of a widget's card in dips: the same for all, rounder for a big Glass clock.
+fn corner_for(id: &str, size: u8) -> f32 {
+    if id == "glassclock" {
+        return (dims_for(id, size).1 * 0.22).clamp(CORNER, 46.0);
+    }
+    CORNER
 }
 
 pub const AUTO: i32 = i32::MIN;
@@ -229,6 +318,8 @@ struct Wd {
     beat: u32,
     /// Gliding into its spot: from, to (screen pixels), and since when.
     glide: Option<(f32, f32, f32, f32, std::time::Instant)>,
+    /// The Glass clock settings this window was last drawn with (see `set_clock`).
+    clock_gen: u32,
 }
 
 pub struct Desk {
@@ -278,13 +369,13 @@ impl Desk {
         let sizes: Vec<(i32, i32)> = blank
             .iter()
             .map(|s| {
-                let d = dims(s.size);
+                let d = dims_for(&s.id, s.size);
                 ((d.0 * scale).round() as i32, (d.1 * scale).round() as i32)
             })
             .collect();
         let slots = auto_slots(&sizes, sw, sh, (24.0 * scale) as i32);
         for spec in &specs {
-            let d = dims(spec.size);
+            let d = dims_for(&spec.id, spec.size);
             let px = ((d.0 * scale).round() as i32, (d.1 * scale).round() as i32);
             let (x, y) = if spec.x == AUTO || spec.y == AUTO {
                 let i = blank.iter().position(|b| b.id == spec.id).unwrap_or(0);
@@ -302,9 +393,14 @@ impl Desk {
                 };
                 let resized = px != w.px || (scale - w.scale).abs() > 0.001 || spec.size != w.spec.size;
                 w.spec = spec.clone();
+                // (the Glass clock's settings changed: it is drawn again with them)
+                let restyled = w.clock_gen != clock_gen_now();
+                w.clock_gen = clock_gen_now();
                 if moved || resized {
                     w.scale = scale;
                     w.place(x, y, px);
+                    w.draw(gfx);
+                } else if restyled {
                     w.draw(gfx);
                 }
                 continue;
@@ -331,6 +427,7 @@ impl Desk {
                 need: true,
                 beat: 0,
                 glide: None,
+                clock_gen: clock_gen_now(),
             };
             w.place(x, y, px);
             unsafe {
@@ -695,7 +792,7 @@ impl Wd {
         self.need = false;
         let (x, y, w, h) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
         let sc = self.scale;
-        let rad = CORNER * sc;
+        let rad = corner_for(&self.spec.id, self.spec.size) * sc;
         let Some(b) = crate::refract::bar_rim(x, y, w, h, rad, sc, glass_tune(), self.rim_sum) else { return };
         self.rim_sum = b.sum;
         let mut changed = false;
@@ -719,15 +816,26 @@ impl Wd {
         if matches!(self.spec.id.as_str(), "music") {
             music_refresh();
         }
+        let corner = corner_for(&self.spec.id, self.spec.size);
+        // (the Glass clock: its font for the digits, its tint and saturation for the glass behind it, and the next beat when
+        // the minute changes: nothing needs drawing in between)
+        if self.spec.id == "glassclock" {
+            let c = clock_look();
+            crate::gfx::set_clock_font(clock_family(gfx, c.font));
+            crate::glasscap::set_window_look(self.hwnd.0 as isize, Some([c.hue, c.tint, c.sat]));
+            unsafe {
+                SetTimer(Some(self.hwnd), T_TICK, ms_to_next_minute(), None);
+            }
+        }
         // (the clear look: the card is live liquid glass, like the Control Center's)
         let clear = crate::menubar::clear_glass();
         {
             let sc = self.scale;
-            let (dw, dh) = dims(self.spec.size);
+            let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
             if clear {
                 self.host.set_glass_styles(&[8]);
                 self.host.set_glass_bend(crate::host::bend_level());
-                self.host.set_glass(&[(Rect::new(sc, sc, (dw - 2.0) * sc, (dh - 2.0) * sc), CORNER * sc, 1.0)]);
+                self.host.set_glass(&[(Rect::new(sc, sc, (dw - 2.0) * sc, (dh - 2.0) * sc), corner * sc, 1.0)]);
             } else {
                 self.host.set_glass(&[]);
             }
@@ -739,7 +847,7 @@ impl Wd {
                 return;
             }
         };
-        let (dw, dh) = dims(self.spec.size);
+        let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
         {
             let Self { res, spec, scale, blur, rim, .. } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
@@ -747,16 +855,20 @@ impl Wd {
             p.smooth = true;
             p.clear();
             let r = Rect::new(0.0, 0.0, dw, dh);
+            // (the Glass clock: the glass behind it as set, how dense and, with no live glass, its tint)
+            if spec.id == "glassclock" {
+                clock_veil(&mut p, r.inset(1.0), corner, clear);
+            }
             if clear {
-                crate::menubar::glass_skin(&p, r.inset(1.0), CORNER);
+                crate::menubar::glass_skin(&p, r.inset(1.0), corner);
             } else {
                 match blur.as_ref() {
                     // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
                     // (macOS 27's widgets: a clearer glass, only lightly darkened, with a bright frost toward the top)
                     Some(b) => {
-                        p.fill_rim_rounded(b, r.inset(1.0), CORNER, 1.0);
-                        p.fill_rounded(r.inset(1.0), CORNER, Color::rgba(0.05, 0.06, 0.09, 0.20));
-                        if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), CORNER)) {
+                        p.fill_rim_rounded(b, r.inset(1.0), corner, 1.0);
+                        p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.05, 0.06, 0.09, 0.20));
+                        if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), corner)) {
                             p.fill_geometry_vgrad(
                                 &g,
                                 r.y,
@@ -765,7 +877,7 @@ impl Wd {
                             );
                         }
                     }
-                    None => p.fill_rounded(r.inset(1.0), CORNER, Color::rgba(0.06, 0.07, 0.10, 0.88)),
+                    None => p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.06, 0.07, 0.10, 0.88)),
                 }
             }
             // the wide bending edge, then the thin light along it
@@ -776,9 +888,9 @@ impl Wd {
                 }
                 // (the thick look's rim, or the old thin light)
                 if crate::menubar::thick_glass() {
-                    crate::menubar::thick_rim(&p, r.inset(1.0), CORNER);
+                    crate::menubar::thick_rim(&p, r.inset(1.0), corner);
                 } else {
-                    p.stroke_rounded_lit(r.inset(0.75), CORNER - 0.75, 1.6, &LIT);
+                    p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
                 }
             }
             paint(&mut p, &spec.id, spec.size, r);
@@ -795,6 +907,7 @@ impl Drop for Wd {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_TICK);
             let _ = KillTimer(Some(self.hwnd), T_GLASS);
+            crate::glasscap::set_window_look(self.hwnd.0 as isize, None);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -846,7 +959,7 @@ fn uncovered(me: HWND, r: &RECT) -> bool {
 /// How often a widget redraws (ms).
 fn interval(id: &str) -> u32 {
     match id {
-        "clock" | "digital" => 1000,
+        "clock" | "digital" | "glassclock" => 1000,
         "cpu" => 2000,
         "music" => 2500,
         "memory" => 3000,
@@ -894,7 +1007,7 @@ pub fn drag_from_icon(items: Vec<String>, id: String, ui_scale: f32) {
         }
         let mut specs = parse_items(&items);
         let size = specs.iter().find(|s| s.id == id).map(|s| s.size).unwrap_or(1);
-        let (w, h) = dims(size);
+        let (w, h) = dims_for(&id, size);
         let s = scale_for(ui_scale);
         let (x, y) = (b.x - (w * s / 2.0) as i32, b.y - (h * s / 2.0) as i32);
         match specs.iter_mut().find(|s| s.id == id) {
@@ -960,10 +1073,92 @@ fn txt(p: &mut Painter, s: &str, r: Rect, size: f32, a: f32, bold: bool, center:
     p.text(s, r, &st);
 }
 
+/// The family the Glass clock's digits are drawn with (empty when the font is not installed: the display font).
+fn clock_family(gfx: &Gfx, font: u8) -> &'static str {
+    let fam = CLOCK_FONTS[(font as usize).min(CLOCK_FONTS.len() - 1)].2;
+    if font > 0 && gfx.font_installed(fam) {
+        fam
+    } else {
+        ""
+    }
+}
+
+/// Milliseconds until the minute changes (the Glass clock needs no drawing in between).
+fn ms_to_next_minute() -> u32 {
+    let t = unsafe { GetLocalTime() };
+    ((60 - t.wSecond as i32) * 1000 - t.wMilliseconds as i32 + 30).clamp(30, 60_030) as u32
+}
+
+/// A colour of this hue (degrees), fully vivid.
+fn hue_rgb(h: f32) -> (f32, f32, f32) {
+    let h6 = h.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h6 % 2.0 - 1.0).abs();
+    match h6 as i32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    }
+}
+
+/// The Glass clock's card: how dense the glass behind it is (the live glass is behind it at every level), and, where there is no
+/// live glass, its tint as a wash.
+fn clock_veil(p: &mut Painter, r: Rect, rad: f32, live: bool) {
+    let c = clock_look();
+    if c.opacity > 0.004 {
+        p.fill_rounded(r, rad, Color::rgba(0.03, 0.04, 0.06, 0.70 * c.opacity));
+    }
+    if !live && c.tint > 0.004 {
+        let (cr, cg, cb) = hue_rgb(c.hue);
+        p.fill_rounded(r, rad, Color::rgba(cr, cg, cb, 0.45 * c.tint));
+    }
+}
+
+/// The Glass clock: the date over big digits that look like glass, in the middle of the card.
+fn glassclock(p: &mut Painter, _size: u8, r: Rect) {
+    let c = clock_look();
+    let t = now();
+    // everything is laid out for a card 300 x 128 dips (100 high without the date) and grows with it
+    let k = r.h / if c.date { 128.0 } else { 100.0 };
+    let time = if c.h24 { format!("{:02}:{:02}", t.h, t.mi) } else { format!("{}:{:02}", clock12(t.h), t.mi) };
+    let mut top = 0.0;
+    if c.date {
+        // "15 Sunday": the day, then its name
+        let date = format!("{} {}", t.d, DAYS[t.dow as usize]);
+        let st = TextStyle::new(15.0 * k, Color::white(0.80)).clock_font().weight(500).center();
+        p.text(&date, Rect::new(r.x, r.y + 12.0 * k, r.w, 24.0 * k), &st);
+        top = 30.0 * k;
+    }
+    // the digits: as big as the card allows, smaller when the font is wide
+    let mut size = 84.0 * k;
+    let mut st = TextStyle::new(size, Color::white(1.0)).clock_font().weight(c.weight).center();
+    let (w, _) = p.measure(&time, &st);
+    let avail = r.w - 40.0 * k;
+    if w > avail && w > 1.0 {
+        size *= avail / w;
+        st = TextStyle { size, ..st };
+    }
+    let (_, h) = p.measure(&time, &st);
+    let cy = if c.date { r.y + top + (r.h - top - 8.0 * k) * 0.5 } else { r.y + r.h * 0.5 };
+    let area = Rect::new(r.x, cy - h * 0.5, r.w, h);
+    if c.glass_digits {
+        // a soft shadow under them, then the glass lettering (plain white if that cannot be made)
+        p.text_blurred(&time, area.translate(0.0, 3.0 * k), &TextStyle { color: Color::black(0.30), ..st }, 4.0 * k);
+        if !p.glass_text(&time, area, &st, 1.4 * k.max(0.7), 0.24) {
+            p.text(&time, area, &st);
+        }
+    } else {
+        p.text(&time, area, &st);
+    }
+}
+
 fn paint(p: &mut Painter, id: &str, size: u8, r: Rect) {
     match id {
         "clock" => clock(p, size, r),
         "digital" => digital(p, size, r),
+        "glassclock" => glassclock(p, size, r),
         "calendar" => calendar(p, size, r),
         "progress" => progress(p, size, r),
         "weather" => weather(p, size, r),
@@ -1261,7 +1456,7 @@ fn zones(id: &str, size: u8, r: Rect) -> Vec<(Rect, u8)> {
 }
 
 fn zone_at(spec: &Spec, x: f32, y: f32) -> Option<u8> {
-    let (dw, dh) = dims(spec.size);
+    let (dw, dh) = dims_for(&spec.id, spec.size);
     zones(&spec.id, spec.size, Rect::new(0.0, 0.0, dw, dh)).into_iter().find(|z| z.0.contains(x, y)).map(|z| z.1)
 }
 

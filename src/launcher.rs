@@ -55,6 +55,117 @@ pub(crate) mod mac27;
 const CLASS: PCWSTR = w!("DynamicNotch.Launcher");
 const T_ANIM: usize = 1;
 const T_ICON: usize = 2;
+
+// -- icons, thumbnails and previews are loaded on helper threads -------------------------------------------------------
+// (they used to be loaded while drawing: a slow file, such as one in OneDrive that is not downloaded yet, held the whole
+// launcher still for seconds after the first word was typed)
+
+/// What a helper thread loads.
+enum Load {
+    /// An app's or a file's icon (its path, its name).
+    Icon(String, String),
+    /// An image's thumbnail (its path, the size).
+    Thumb(String, i32),
+    /// A text file's first lines (its path).
+    Text(String),
+}
+
+/// What came back.
+enum Loaded {
+    Img(Option<ImageData>),
+    Text(String),
+}
+
+#[derive(Default)]
+struct Loads {
+    queue: Vec<(String, Load)>,
+    busy: std::collections::HashSet<String>,
+    done: Vec<(String, Loaded)>,
+}
+
+static LOADS: Mutex<Option<Loads>> = Mutex::new(None);
+static LOADS_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn loads<R>(f: impl FnOnce(&mut Loads) -> R) -> R {
+    let mut g = LOADS.lock().unwrap_or_else(|p| p.into_inner());
+    f(g.get_or_insert_with(Loads::default))
+}
+
+/// Asks for `key` to be loaded in the background (nothing happens when it is already on its way).
+fn want_load(key: &str, job: Load) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for i in 0..2 {
+            let _ = std::thread::Builder::new().name(format!("launcher-icons-{i}")).spawn(load_worker);
+        }
+    });
+    loads(|l| {
+        if l.busy.contains(key) || l.queue.iter().any(|q| q.0 == key) || l.done.iter().any(|d| d.0 == key) {
+            return;
+        }
+        // (only the newest wishes count: what scrolled away long ago is dropped)
+        if l.queue.len() >= 32 {
+            l.queue.remove(0);
+        }
+        l.queue.push((key.to_string(), job));
+    });
+    LOADS_CV.notify_one();
+}
+
+/// Something is still being loaded.
+fn loading() -> bool {
+    loads(|l| !l.queue.is_empty() || !l.busy.is_empty())
+}
+
+/// Something has been loaded and waits to be shown.
+fn loads_ready() -> bool {
+    loads(|l| !l.done.is_empty())
+}
+
+fn take_loaded() -> Vec<(String, Loaded)> {
+    loads(|l| std::mem::take(&mut l.done))
+}
+
+fn load_worker() {
+    unsafe {
+        let _ =
+            windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+    low_priority();
+    loop {
+        let (key, job) = {
+            let mut g = LOADS.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                let l = g.get_or_insert_with(Loads::default);
+                // (the newest wish first: what is on screen now)
+                if let Some(j) = l.queue.pop() {
+                    l.busy.insert(j.0.clone());
+                    break j;
+                }
+                g = LOADS_CV.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+            Load::Icon(path, name) => Loaded::Img(crate::dock::icon_for_path(&path, &name)),
+            Load::Thumb(path, size) => Loaded::Img(dragdrop::thumbnail(&path, size)),
+            Load::Text(path) => {
+                use std::io::Read;
+                let mut buf = vec![0u8; 1500];
+                let n = std::fs::File::open(&path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+                buf.truncate(n);
+                Loaded::Text(if buf.contains(&0) { String::new() } else { String::from_utf8_lossy(&buf).into_owned() })
+            }
+        }))
+        .unwrap_or(Loaded::Img(None));
+        loads(|l| {
+            l.busy.remove(&key);
+            if l.done.len() > 64 {
+                l.done.remove(0);
+            }
+            l.done.push((key, out));
+        });
+    }
+}
 const T_TRIM: usize = 3;
 const T_FREE: usize = 4;
 const T_FLASH: usize = 5;
@@ -1979,20 +2090,32 @@ impl Launcher {
         if IMAGES.contains(&ext.as_str()) {
             let key = format!("prev:{path}");
             if !self.icons.contains_key(&key) {
-                let img = dragdrop::thumbnail(path, 256);
-                self.icons.insert(key, img);
+                want_load(&key, Load::Thumb(path.to_string(), 256));
             }
         } else if TEXTS.contains(&ext.as_str()) && !self.texts.contains_key(path) {
-            use std::io::Read;
-            if self.texts.len() > 16 {
-                self.texts.clear();
-            }
-            let mut buf = vec![0u8; 1500];
-            let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
-            buf.truncate(n);
-            let text = if buf.contains(&0) { String::new() } else { String::from_utf8_lossy(&buf).into_owned() };
-            self.texts.insert(path.to_string(), text);
+            want_load(&format!("text:{path}"), Load::Text(path.to_string()));
         }
+    }
+
+    /// What the helper threads loaded goes where it is shown. True when something came.
+    fn take_loads(&mut self) -> bool {
+        let got = take_loaded();
+        let any = !got.is_empty();
+        for (k, v) in got {
+            match v {
+                Loaded::Img(img) => {
+                    self.icons.insert(k, img);
+                }
+                Loaded::Text(t) => {
+                    if self.texts.len() > 16 {
+                        self.texts.clear();
+                    }
+                    let path = k.strip_prefix("text:").unwrap_or(&k).to_string();
+                    self.texts.insert(path, t);
+                }
+            }
+        }
+        any
     }
 
     /// Send the question to Gemini (the key is the one from Settings → Gemini).
@@ -2846,6 +2969,13 @@ impl Launcher {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_ICON);
                 }
+                // (icons still on their way and none has come yet: look again soon instead of drawing the same picture)
+                if loading() && !loads_ready() {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), T_ICON, 40, None);
+                    }
+                    return Some(LRESULT(0));
+                }
                 self.draw(gfx);
                 Some(LRESULT(0))
             }
@@ -2960,6 +3090,8 @@ impl Launcher {
             self.icon_gen = ver;
             self.icons.clear();
         }
+        // (what the helper threads loaded since the last picture)
+        self.take_loads();
         let mut want: Vec<(String, String)> = Vec::new();
         // the file on the left: its picture or its first lines
         let shown = self.pending.as_ref().map(|(_, h)| h).or_else(|| self.cur());
@@ -3002,26 +3134,20 @@ impl Launcher {
         }
         want.retain(|(k, _)| !self.icons.contains_key(k));
         if want.is_empty() {
-            return false;
+            return loading();
         }
         if self.icons.len() > 96 {
             self.icons.clear();
         }
-        let mut loaded = 0;
         let mut missing = false;
         for (k, name) in want {
             if self.icons.contains_key(&k) {
                 continue;
             }
-            if loaded >= 3 {
-                missing = true;
-                break;
-            }
-            loaded += 1;
-            let img = crate::dock::icon_for_path(&k, &name);
-            self.icons.insert(k, img);
+            want_load(&k, Load::Icon(k.clone(), name));
+            missing = true;
         }
-        missing
+        missing || loading()
     }
 
     fn draw(&mut self, gfx: &Gfx) {
@@ -3040,7 +3166,7 @@ impl Launcher {
         let missing = self.load_icons();
         if missing {
             unsafe {
-                SetTimer(Some(self.hwnd), T_ICON, 6, None);
+                SetTimer(Some(self.hwnd), T_ICON, 30, None);
             }
         }
         LIGHT.store(self.cfg.light, std::sync::atomic::Ordering::Relaxed);

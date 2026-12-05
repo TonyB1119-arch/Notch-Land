@@ -160,6 +160,9 @@ pub struct Appearance {
     /// Most frames a second the notch draws while it moves (30 - 240). 60 is smooth and light; raise it on a fast display for
     /// even smoother motion at a higher CPU cost.
     pub max_fps: f32,
+    /// Full power: the old, heavier glass and animations (up to the screen's full frame rate, the live glass redrawn with every
+    /// new picture). Off (the default): the power saver, which looks almost the same.
+    pub full_power: bool,
     /// Extra UI scale on top of the monitor DPI.
     pub scale: f32,
 }
@@ -199,6 +202,7 @@ impl Default for Appearance {
             mono_icons: true,
             page_blur: false,
             max_fps: 60.0,
+            full_power: false,
             scale: 1.0,
         }
     }
@@ -476,10 +480,41 @@ impl Default for ShelfCfg {
 }
 
 /// Desktop widgets (Settings → Widgets): "id|size|x|y" for each one that is on.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeskCfg {
     pub items: Vec<String>,
+    /// The Glass clock widget: its font (an id from `desk::CLOCK_FONTS`), how thin or bold its digits are (100 - 900), its size
+    /// on top of small / medium / large (0.5 - 2), 24-hour time, the date line, glass-style digits (off: solid white), how dense
+    /// the glass behind it is (0 - 1), its tint's colour (degrees) and strength (0 - 1) and its colour saturation (0 - 3).
+    pub clock_font: String,
+    pub clock_weight: f32,
+    pub clock_scale: f32,
+    pub clock_24h: bool,
+    pub clock_date: bool,
+    pub clock_glass_digits: bool,
+    pub clock_opacity: f32,
+    pub clock_tint_hue: f32,
+    pub clock_tint: f32,
+    pub clock_sat: f32,
+}
+
+impl Default for DeskCfg {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            clock_font: "modern".into(),
+            clock_weight: 400.0,
+            clock_scale: 1.0,
+            clock_24h: true,
+            clock_date: true,
+            clock_glass_digits: true,
+            clock_opacity: 0.25,
+            clock_tint_hue: 210.0,
+            clock_tint: 0.0,
+            clock_sat: 1.8,
+        }
+    }
 }
 
 /// The radial menu (hotkey: `[hotkeys] radial`): two rings of eight apps around the pointer.
@@ -753,6 +788,9 @@ pub struct MenubarCfg {
     pub clear_glass: bool,
     /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
     pub thick_glass: bool,
+    /// The macOS 26 look, on top of the thick look: a rainbow at the edges, a brighter double rim, a lighter, milkier body and
+    /// a slightly wider bend (off: the look before).
+    pub tahoe_glass: bool,
     /// Liquid glass on the bar, its panels, the launcher, the dock and the pop-ups (off: plain blur; the desktop widgets
     /// keep theirs either way).
     pub liquid_glass: bool,
@@ -779,6 +817,7 @@ impl Default for MenubarCfg {
             mac_hud: true,
             clear_glass: true,
             thick_glass: true,
+            tahoe_glass: true,
             liquid_glass: true,
             glass_lite: true,
             corner_tl: "off".into(),

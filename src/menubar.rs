@@ -424,9 +424,73 @@ const THICK_SIDE: [(f32, Color); 4] = [
     (1.00, Color::rgba(0.0, 0.0, 0.0, 0.0)),
 ];
 
+/// Settings -> "Glass: macOS 26 look": a brighter double rim with a touch of rainbow, and a lighter, milkier body.
+static TAHOE_GLASS: AtomicBool = AtomicBool::new(true);
+
+/// The macOS 26 look is on.
+pub(crate) fn tahoe_glass() -> bool {
+    TAHOE_GLASS.load(Ordering::Relaxed)
+}
+
+/// The macOS 26 rim (from the screenshots): brightest at the top left and bottom right corners, dimmer down the long edges, a
+/// second fine line of light just inside it (so the glass reads as thick), a faint rainbow where the edge bends the light, a
+/// soft glow inside the rim and only a breath of shadow outside.
+fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
+    for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
+        p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
+    }
+    let at = |i: f32| (r.inset(i), (rad - i).max(0.0));
+    // a soft glow just inside the rim
+    let (g, gr) = at(4.0);
+    p.stroke_rounded_lit_corners(
+        g,
+        gr,
+        6.0,
+        &[(0.0, Color::white(0.08)), (0.3, Color::white(0.0)), (0.7, Color::white(0.0)), (1.0, Color::white(0.065))],
+    );
+    // the rainbow: blue toward the top left, warm toward the other corners
+    let (c, cr) = at(1.7);
+    p.stroke_rounded_lit_corners(
+        c,
+        cr,
+        1.2,
+        &[
+            (0.0, Color::rgba(0.55, 0.78, 1.0, 0.24)),
+            (0.5, Color::rgba(1.0, 0.86, 0.45, 0.20)),
+            (1.0, Color::rgba(1.0, 0.62, 0.72, 0.20)),
+        ],
+    );
+    // the second, finer line of light inside the rim
+    let (s, sr) = at(2.4);
+    p.stroke_rounded_lit_corners(
+        s,
+        sr,
+        1.0,
+        &[(0.0, Color::white(0.30)), (0.35, Color::white(0.05)), (0.65, Color::white(0.05)), (1.0, Color::white(0.26))],
+    );
+    // the rim itself
+    let (e, er) = at(0.75);
+    p.stroke_rounded_lit_corners(
+        e,
+        er,
+        1.5,
+        &[
+            (0.0, Color::white(0.72)),
+            (0.22, Color::white(0.34)),
+            (0.5, Color::white(0.18)),
+            (0.78, Color::white(0.32)),
+            (1.0, Color::white(0.64)),
+        ],
+    );
+}
+
 /// The thick look's edge, as in the video: lit from above, so a bright line along the top and the bottom fading down
 /// the sides, a thin dark line along the sides, and only a breath of shadow outside.
 pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
+    if tahoe_glass() {
+        tahoe_rim(p, r, rad);
+        return;
+    }
     for (d, a) in [(1.0f32, 0.06f32), (2.2, 0.03)] {
         p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
     }
@@ -466,6 +530,17 @@ fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
     let k = cc_light();
     if k > 0.01 {
         p.fill_rounded(r, rad, Color::black(0.16 * k));
+    }
+    // (the macOS 26 look: a lighter, milky body over the live glass, brightest at the top)
+    if tahoe_glass() && crate::glasscap::running() {
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+            p.fill_geometry_vgrad(
+                &g,
+                r.y,
+                r.bottom(),
+                &[(0.0, Color::white(0.11)), (0.5, Color::white(0.06)), (1.0, Color::white(0.075))],
+            );
+        }
     }
     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
     if !crate::glasscap::running() {
@@ -2582,6 +2657,8 @@ impl MenuBar {
         THICK_GLASS.store(self.cfg.thick_glass, Ordering::Relaxed);
         crate::glasscap::set_glass_all(self.cfg.liquid_glass);
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
+        TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
+        crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_lite(self.cfg.glass_lite);
         // (a panel or a pop-up open: its glass shows the desktop widgets)
         crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());

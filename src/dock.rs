@@ -1155,7 +1155,7 @@ impl Dock {
             self.anim_on = true;
             self.last_tick = Instant::now();
             unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 10, None);
+                SetTimer(Some(self.hwnd), T_ANIM, if crate::pacer::full_power() { 10 } else { 16 }, None);
             }
         }
     }

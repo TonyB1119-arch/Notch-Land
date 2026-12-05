@@ -326,6 +326,21 @@ impl Settings {
     }
 }
 
+/// A colour of this hue (degrees), for the swatch beside a tint slider.
+fn hue_dot(h: f32) -> Color {
+    let h6 = h.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h6 % 2.0 - 1.0).abs();
+    let (r, g, b) = match h6 as i32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    Color::rgba(r, g, b, 1.0)
+}
+
 fn put(ui: &mut Ui, section: &str, key: &str, value: String) {
     ui.fx.save_config.push((section.to_string(), key.to_string(), value));
 }
@@ -406,10 +421,10 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 48.5,
+        9 => 50.5,
         10 => 14.0,
         11 => 22.0,
-        12 => 12.0,
+        12 => 28.0,
         13 => 22.5,
         14 => 4.5,
         15 => 5.5,
@@ -423,7 +438,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 61] = [
+const DOCK_MAP: [(u8, u8); 63] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -485,6 +500,8 @@ const DOCK_MAP: [(u8, u8); 61] = [
     (3, 11),
     (3, 12),
     (3, 13),
+    (3, 14),
+    (3, 15),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -1389,6 +1406,96 @@ impl Settings {
         if changed {
             put(ui, "desk", "items", crate::desk::list_value(&specs));
         }
+
+        // the Glass clock's own look
+        let d = &self.cfg.desk;
+        let b = crate::desk::CHOICES.len() + 2;
+        let row = row_rect(body, b);
+        ui.p.text(
+            "Glass clock: its own font, size, glass and colour",
+            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            &TextStyle::new(12.0, palette::TEXT_DIM).semibold(),
+        );
+        let row = row_rect(body, b + 1);
+        label(ui, row, "Glass clock: font");
+        let names: Vec<&str> = crate::desk::CLOCK_FONTS.iter().map(|f| f.1).collect();
+        let sel = crate::desk::CLOCK_FONTS.iter().position(|f| f.0 == d.clock_font);
+        let seg = Rect::new(row.right() - 8.0 - 420.0, row.y + 3.0, 420.0, row.h - 6.0);
+        if let Some(i) = segmented(ui, seg, &names, sel, accent) {
+            put(ui, "desk", "clock_font", toml_str(crate::desk::CLOCK_FONTS[i].0));
+        }
+        slider_row(
+            ui,
+            row_rect(body, b + 2),
+            "Glass clock: digit weight (thin to bold)",
+            d.clock_weight,
+            (100.0, 800.0),
+            format!("{:.0}", d.clock_weight),
+            "desk",
+            "clock_weight",
+        );
+        slider_row(
+            ui,
+            row_rect(body, b + 3),
+            "Glass clock: size (on top of the size above)",
+            d.clock_scale,
+            (0.5, 2.0),
+            format!("{:.0}%", d.clock_scale * 100.0),
+            "desk",
+            "clock_scale",
+        );
+        toggle_row(ui, row_rect(body, b + 4), "Glass clock: 24-hour time", d.clock_24h, "desk", "clock_24h");
+        toggle_row(ui, row_rect(body, b + 5), "Glass clock: show the date", d.clock_date, "desk", "clock_date");
+        toggle_row(
+            ui,
+            row_rect(body, b + 6),
+            "Glass clock: glass-style digits (off: solid white)",
+            d.clock_glass_digits,
+            "desk",
+            "clock_glass_digits",
+        );
+        slider_row(
+            ui,
+            row_rect(body, b + 7),
+            "Glass clock: glass opacity (it stays liquid glass)",
+            d.clock_opacity,
+            (0.0, 1.0),
+            format!("{:.0}%", d.clock_opacity * 100.0),
+            "desk",
+            "clock_opacity",
+        );
+        let row = row_rect(body, b + 8);
+        slider_row(
+            ui,
+            row,
+            "Glass clock: tint colour",
+            d.clock_tint_hue,
+            (0.0, 360.0),
+            format!("{:.0}\u{b0}", d.clock_tint_hue),
+            "desk",
+            "clock_tint_hue",
+        );
+        ui.p.fill_circle(row.right() - 54.0 - 176.0 - 16.0, row.cy(), 7.0, hue_dot(d.clock_tint_hue));
+        slider_row(
+            ui,
+            row_rect(body, b + 9),
+            "Glass clock: tint strength (0 = clear glass)",
+            d.clock_tint,
+            (0.0, 1.0),
+            format!("{:.0}%", d.clock_tint * 100.0),
+            "desk",
+            "clock_tint",
+        );
+        slider_row(
+            ui,
+            row_rect(body, b + 10),
+            "Glass clock: saturation (colour boost)",
+            d.clock_sat,
+            (0.0, 3.0),
+            format!("{:.0}%", d.clock_sat * 100.0),
+            "desk",
+            "clock_sat",
+        );
     }
 
     fn notch(&mut self, ui: &mut Ui, body: Rect) {
@@ -1922,6 +2029,22 @@ impl Settings {
             self.cfg.menubar.liquid_glass,
             "menubar",
             "liquid_glass",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 61, page),
+            "Glass: macOS 26 look (rainbow edges, bright double rim, lighter body; off: the look before)",
+            self.cfg.menubar.tahoe_glass,
+            "menubar",
+            "tahoe_glass",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 62, page),
+            "Full power: the old, heavier glass and animations (more CPU, GPU and battery; off: power saver)",
+            self.cfg.appearance.full_power,
+            "appearance",
+            "full_power",
         );
     }
     fn glass(&mut self, ui: &mut Ui, body: Rect) {

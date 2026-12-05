@@ -89,6 +89,22 @@ impl Drop for Pacer {
     }
 }
 
+/// Settings -> Glass -> "Full power": off (the default), animations are held to 60 frames a second and the live glass is
+/// redrawn less often (see `glasscap`); on, everything runs at the screen's full rate as before.
+static FULL_POWER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_full_power(on: bool) {
+    FULL_POWER.store(on, Ordering::Relaxed);
+}
+
+/// Full power is on (the old, heavier way).
+pub fn full_power() -> bool {
+    FULL_POWER.load(Ordering::Relaxed)
+}
+
+/// The power saver's frame cap: 60 frames a second (a little under the period, so a 60 Hz screen is never held back).
+const SAVER_GAP_US: u128 = 13_333;
+
 fn load_wait_clock() -> Option<WaitClockFn> {
     unsafe {
         let lib = LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?;
@@ -129,6 +145,8 @@ fn run(s: Arc<Shared>, hwnd: SendHwnd) {
         last = Instant::now();
         // frame-rate cap: on a faster display some refreshes are simply skipped
         let gap = s.gap_us.load(Ordering::Relaxed) as u128;
+        // (the power saver: at most 60 frames a second, whatever the screen)
+        let gap = if full_power() { gap } else { gap.max(SAVER_GAP_US) };
         if gap > 0 && posted.elapsed().as_micros() < gap {
             continue;
         }

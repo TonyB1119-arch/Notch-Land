@@ -1000,6 +1000,7 @@ impl App {
             self.cfg.launcher.glass_materialize,
         );
         crate::glasscap::set_snell(self.cfg.glass.snell_ior, self.cfg.glass.snell_thick, self.cfg.glass.snell_round);
+        crate::pacer::set_full_power(self.cfg.appearance.full_power);
         crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
         crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
         crate::launcher::mac27::set_edge(
@@ -1130,6 +1131,7 @@ impl App {
             // WM_WTSSESSION_CHANGE: wParam 8 = WTS_SESSION_UNLOCK
             0x02B1 => {
                 if wp.0 == 8 {
+                    crate::modules::osd::resumed();
                     self.broadcast(SystemEvent::Command { verb: "unlocked".into(), args: vec![] });
                 }
                 Some(LRESULT(0))
@@ -1212,6 +1214,11 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_POWERBROADCAST => {
+                // (waking from sleep: WMI's brightness events have to be asked for again)
+                if matches!(wp.0, 0x6 | 0x7 | 0x12) {
+                    crate::modules::osd::resumed();
+                    crate::glasscap::display_changed();
+                }
                 self.broadcast(SystemEvent::PowerChanged);
                 Some(LRESULT(1))
             }
@@ -1229,6 +1236,8 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                // (the live glass follows the screens as they are now)
+                crate::glasscap::display_changed();
                 self.place();
                 Some(LRESULT(0))
             }
@@ -2493,6 +2502,7 @@ impl App {
                     self.cfg.glass.snell_thick,
                     self.cfg.glass.snell_round,
                 );
+                crate::pacer::set_full_power(self.cfg.appearance.full_power);
                 crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
                 crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
                 crate::launcher::mac27::set_edge(
@@ -4920,6 +4930,8 @@ impl App {
         }
         let comp = self.host.compositor.clone();
         let scale = self.cfg.appearance.scale;
+        // (the Glass clock's own settings, before the widgets are sized)
+        crate::desk::set_clock(&self.cfg.desk);
         if let Some(d) = self.desk.as_mut() {
             d.sync(&self.gfx, &comp, specs, scale);
         }
