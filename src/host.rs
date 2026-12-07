@@ -75,6 +75,8 @@ pub struct Host {
     _content: SpriteVisual,
     sbrush: CompositionSurfaceBrush,
     swapchain: IDXGISwapChain1,
+    /// The picture as the memory sweep sees it (see `park_hidden`).
+    park: std::rc::Rc<Park>,
     dc: ID2D1DeviceContext,
     pub size: (i32, i32),
     pub bars: Bars,
@@ -138,6 +140,14 @@ impl Host {
 
             // Direct2D content
             let swapchain = create_swapchain(gfx, w, h)?;
+            let park = std::rc::Rc::new(Park {
+                hwnd: hwnd.0 as isize,
+                swapchain: std::cell::RefCell::new(swapchain.clone()),
+                size: std::cell::Cell::new((w, h)),
+                parked: std::cell::Cell::new(false),
+                hidden_since: std::cell::Cell::new(None),
+            });
+            PARKS.with(|p| p.borrow_mut().push(std::rc::Rc::downgrade(&park)));
             let interop: ICompositorInterop = compositor.cast()?;
             let surface = interop.CreateCompositionSurfaceForSwapChain(&swapchain)?;
             let sbrush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
@@ -183,6 +193,7 @@ impl Host {
                 _content: content,
                 sbrush,
                 swapchain,
+                park,
                 dc,
                 size: (w, h),
                 bars,
@@ -193,10 +204,20 @@ impl Host {
 
     pub fn resize(&mut self, w: i32, h: i32) -> Result<()> {
         if (w, h) != self.size {
-            unsafe {
-                self.swapchain.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            // (put away: it gets the new size when it next draws)
+            if !self.park.parked.get() {
+                unsafe {
+                    self.swapchain.ResizeBuffers(
+                        2,
+                        w as u32,
+                        h as u32,
+                        DXGI_FORMAT_UNKNOWN,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )?;
+                }
             }
             self.size = (w, h);
+            self.park.size.set((w, h));
         }
         Ok(())
     }
@@ -204,6 +225,21 @@ impl Host {
     /// Begin drawing into the back buffer. Returns the DC and the pixel
     /// offset of the drawable area (always 0,0 for a swap chain).
     pub fn begin_draw(&self) -> Result<(ID2D1DeviceContext, POINT)> {
+        LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
+        // (its buffers were put away while it was hidden: they come back first)
+        if self.park.parked.get() {
+            let (w, h) = self.size;
+            unsafe {
+                self.swapchain.ResizeBuffers(
+                    2,
+                    w.max(1) as u32,
+                    h.max(1) as u32,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+            }
+            self.park.parked.set(false);
+        }
         unsafe {
             let buf: IDXGISurface = self.swapchain.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -252,6 +288,8 @@ impl Host {
             self.sbrush.SetSurface(&surface)?;
             self.dc = gfx.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             self.swapchain = swapchain;
+            *self.park.swapchain.borrow_mut() = self.swapchain.clone();
+            self.park.parked.set(false);
         }
         Ok(())
     }
@@ -328,6 +366,142 @@ impl Host {
         let _ = self.backdrop_geom.SetCornerRadius(v2(r, r));
         let _ = self.backdrop.SetOpacity(opacity);
     }
+}
+
+// -- memory: hidden windows put their pictures away, and an idle app hands its pages back ---------------------------------
+
+/// A window's picture as the memory sweep sees it: its window, its swap chain, the size it should have, whether its buffers are
+/// put away (1 x 1) and since when the window has been hidden.
+struct Park {
+    hwnd: isize,
+    swapchain: std::cell::RefCell<IDXGISwapChain1>,
+    size: std::cell::Cell<(i32, i32)>,
+    parked: std::cell::Cell<bool>,
+    hidden_since: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+thread_local! {
+    static PARKS: std::cell::RefCell<Vec<std::rc::Weak<Park>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// When anything was last drawn, and when the app last handed its pages back (ms since the app started).
+static LAST_DRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn ms_now() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Every 15 seconds (from the app): a window hidden for 20 seconds puts its picture's buffers away (it gets them back the
+/// next time it draws, before it shows); after 45 seconds with nothing drawn, the app hands its unused pages back to Windows
+/// (at most every 5 minutes); and every 2 minutes the memory is written to notch.log.
+pub fn park_hidden(gfx: &Gfx) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::Instant::now();
+    let (mut put_away, mut kept_mb, mut windows) = (0u32, 0f64, 0u32);
+    PARKS.with(|ps| {
+        let mut ps = ps.borrow_mut();
+        ps.retain(|w| w.strong_count() > 0);
+        for w in ps.iter() {
+            let Some(p) = w.upgrade() else { continue };
+            windows += 1;
+            let visible =
+                unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(p.hwnd as *mut _)).as_bool() };
+            let (pw, ph) = p.size.get();
+            if visible {
+                p.hidden_since.set(None);
+            } else {
+                let since = p.hidden_since.get().unwrap_or(now);
+                p.hidden_since.set(Some(since));
+                if !p.parked.get() && now.duration_since(since).as_secs() >= 20 && pw * ph > 128 * 128 {
+                    let ok = unsafe {
+                        p.swapchain
+                            .borrow()
+                            .ResizeBuffers(2, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
+                            .is_ok()
+                    };
+                    if ok {
+                        p.parked.set(true);
+                    }
+                }
+            }
+            if p.parked.get() {
+                put_away += 1;
+            } else {
+                kept_mb += (pw.max(1) as f64) * (ph.max(1) as f64) * 8.0 / 1_048_576.0;
+            }
+        }
+    });
+    // nothing drawn for 45 seconds: the pages the app does not use go back to Windows (once per quiet spell, at most every 5
+    // minutes; what is used again comes back from memory at once)
+    let t = ms_now();
+    let last = LAST_DRAW.load(Relaxed);
+    let trimmed = TRIMMED.load(Relaxed);
+    if t.saturating_sub(last) > 45_000 && trimmed < last && t.saturating_sub(trimmed) > 300_000 {
+        TRIMMED.store(t, Relaxed);
+        unsafe {
+            let _ = windows::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            );
+        }
+    }
+    // every 2 minutes (and the first time): how much memory the app uses, and where, in notch.log
+    if SWEEPS.fetch_add(1, Relaxed) % 8 == 0 {
+        memory_report(gfx, windows, put_away, kept_mb);
+    }
+}
+
+/// One line in notch.log: the app's own memory (what Task Manager shows is about "in use"), the graphics memory it holds, and
+/// the windows' pictures.
+fn memory_report(gfx: &Gfx, windows: u32, put_away: u32, kept_mb: f64) {
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIAdapter3, IDXGIDevice, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    let mb = |b: usize| b as f64 / 1_048_576.0;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    let _ = unsafe {
+        GetProcessMemoryInfo(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            c.cb,
+        )
+    };
+    let (mut own, mut shared) = (0u64, 0u64);
+    if let Ok(a) =
+        gfx.d3d.cast::<IDXGIDevice>().and_then(|d| unsafe { d.GetAdapter() }).and_then(|a| a.cast::<IDXGIAdapter3>())
+    {
+        let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut i) }.is_ok() {
+            own = i.CurrentUsage;
+        }
+        let mut i = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut i) }.is_ok() {
+            shared = i.CurrentUsage;
+        }
+    }
+    crate::log!(
+        "memory: private {:.0} MB, in use {:.0} MB (peak {:.0} MB), graphics {:.0} MB own + {:.0} MB shared, window pictures {:.0} MB ({} windows, {} put away)",
+        mb(c.PrivateUsage),
+        mb(c.WorkingSetSize),
+        mb(c.PeakWorkingSetSize),
+        own as f64 / 1_048_576.0,
+        shared as f64 / 1_048_576.0,
+        kept_mb,
+        windows,
+        put_away
+    );
 }
 
 unsafe fn create_swapchain(gfx: &Gfx, w: i32, h: i32) -> Result<IDXGISwapChain1> {

@@ -1460,7 +1460,7 @@ pub(crate) fn clear_icon(img: &ImageData) -> ImageData {
             px.extend_from_slice(&[v, v, v, v]);
         }
         let out = ImageData::from_pbgra(img.width, img.height, px);
-        if c.len() > 200 {
+        if c.len() > 64 {
             c.clear();
         }
         c.insert(img.id, out.clone());
@@ -1485,7 +1485,7 @@ pub(crate) fn glass_icon(img: &ImageData, tinted: bool) -> ImageData {
             return i.clone();
         }
         let out = make_glass_icon(img, tinted);
-        if c.len() > 200 {
+        if c.len() > 64 {
             c.clear();
         }
         c.insert(key, out.clone());

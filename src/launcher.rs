@@ -3136,7 +3136,7 @@ impl Launcher {
         if want.is_empty() {
             return loading();
         }
-        if self.icons.len() > 96 {
+        if self.icons.len() > 64 {
             self.icons.clear();
         }
         let mut missing = false;

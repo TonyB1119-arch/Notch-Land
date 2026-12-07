@@ -112,6 +112,8 @@ const HOME: ModuleId = "home";
 const TIMER_WAKE: usize = 1;
 /// Puts the notch back on top of other topmost windows now and then.
 const TIMER_TOP: usize = 0x7A12;
+/// The memory sweep (every 15 seconds, see `host::park_hidden`).
+const TIMER_PARK: usize = 0x7A14;
 const HOME_HEIGHT: f32 = 176.0;
 /// With four tiles in the right column the home page grows a little.
 const HOME_HEIGHT_TALL: f32 = 200.0;
@@ -841,6 +843,9 @@ impl App {
         let gfx = Gfx::new()?;
         let res = Res::new(&gfx)?;
         let host = Host::new(hwnd, &gfx, 64, 64)?;
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_PARK, 15_000, None);
+        }
         let shwnd = SendHwnd::new(hwnd);
         let pacer = Pacer::new(shwnd);
         let (bus, rx) = Bus::new(shwnd);
@@ -1113,6 +1118,10 @@ impl App {
             }
             WM_APP_REMIND => {
                 self.remind_fire();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == TIMER_PARK => {
+                crate::host::park_hidden(&self.gfx);
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == TIMER_TOP => {

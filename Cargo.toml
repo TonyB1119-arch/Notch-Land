@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-notch"
-version = "3.0.537"
+version = "3.0.538"
 edition = "2021"
 description = "A MacBook-style dynamic notch / desktop island for Windows"
 license = "MIT"
@@ -83,7 +83,7 @@ features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_Performance",
+    "Win32_System_ProcessStatus","Win32_System_Performance",
     "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_Registry",
