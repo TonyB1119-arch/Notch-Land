@@ -425,8 +425,8 @@ fn tab_rows(tab: usize) -> f32 {
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
-        13 => 22.5,
-        14 => 4.5,
+        13 => 24.5,
+        14 => 5.5,
         15 => 5.5,
         _ => 25.0,
     }
@@ -438,7 +438,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 64] = [
+const DOCK_MAP: [(u8, u8); 67] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -503,6 +503,9 @@ const DOCK_MAP: [(u8, u8); 64] = [
     (3, 14),
     (3, 15),
     (3, 16),
+    (2, 4),
+    (1, 22),
+    (1, 23),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2054,6 +2057,30 @@ impl Settings {
             self.cfg.menubar.glass_shader,
             "menubar",
             "glass_shader",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 64, page),
+            "macOS 26 Control Center: edit mode with the gallery, thin sliders, its colours (off: the look before)",
+            self.cfg.menubar.cc26,
+            "menubar",
+            "cc26",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 65, page),
+            "Switcher (Alt+Tab): macOS 26 look with app icons on liquid glass (off: the launcher's switcher)",
+            self.cfg.launcher.switch26,
+            "launcher",
+            "switch26",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 66, page),
+            "Custom Alt+Tab switcher (off: Windows' own Alt+Tab)",
+            self.cfg.hotkeys.custom_switch,
+            "hotkeys",
+            "custom_switch",
         );
     }
     fn glass(&mut self, ui: &mut Ui, body: Rect) {

@@ -822,6 +822,216 @@ fn seek_to(secs: f32) {
 /// everything, after the glass edges).
 static SIZE_MENU: Mutex<Option<usize>> = Mutex::new(None);
 static SIZE_MENU_AT: Mutex<Option<(Rect, Ctl, Sz)>> = Mutex::new(None);
+/// Settings -> Control Center -> "macOS 26 Control Center": the edit mode, the gallery, the sliders and the colours as in
+/// macOS 26's video (off: the look before).
+static CC26: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn cc26() -> bool {
+    CC26.load(Ordering::Relaxed)
+}
+
+/// The macOS 26 accent (as in the video): the symbol on a switched-on control, the Done button.
+const ACCENT26: Color = Color::rgba(1.0, 0.80, 0.14, 1.0);
+
+/// A control being dragged out of the gallery: which, and where the pointer is.
+static GAL_GHOST: Mutex<Option<(Ctl, f32, f32)>> = Mutex::new(None);
+/// Where the Control Center is while the gallery is open (a control dropped there is added).
+static CC_AREA: Mutex<Option<Rect>> = Mutex::new(None);
+
+/// The size a control has in the macOS 26 gallery (as it would come into the Control Center).
+fn gal_size(c: Ctl) -> Sz {
+    if c == Ctl::Media {
+        Sz::L
+    } else {
+        ctl_sizes(c)[0]
+    }
+}
+
+/// A control as the macOS 26 gallery shows it: in its own shape (a circle, a capsule or a square) on liquid glass, with
+/// its symbol (and its name on the bigger ones).
+fn gal_preview(p: &mut Painter, lay: &mut Lay, c: Ctl, r: Rect, battery: Option<(u8, bool)>, lit: bool) {
+    let white = Color::white(0.96);
+    let (icon, name, _, _) = ctl_info(c, battery);
+    let round = (r.w - r.h).abs() < 1.0;
+    let rad = if r.h > 110.0 && r.w > 110.0 { 26.0 } else { r.w.min(r.h) * 0.5 };
+    tile(p, lay, r, rad, lit);
+    let draw_icon = |p: &mut Painter, at: Rect| match icon {
+        Some(ic) => p.icon(ic, at, white),
+        None => dark_glyph(p, at.cx(), at.cy(), at.w / 26.0, white),
+    };
+    if round && r.h <= 110.0 {
+        draw_icon(p, r.center_square(r.h * 0.40));
+    } else if r.h <= 110.0 {
+        // a capsule: the symbol in a soft circle, the name beside it
+        let d = r.h * 0.70;
+        let cc = (r.x + r.h * 0.5, r.cy());
+        p.fill_circle(cc.0, cc.1, d * 0.5, Color::white(0.18));
+        draw_icon(p, Rect::centered(cc.0, cc.1, d * 0.5, d * 0.5));
+        p.text(
+            name,
+            Rect::new(r.x + r.h * 0.95, r.y, r.w - r.h * 1.05, r.h),
+            &TextStyle::new(14.0, white).semibold().wrap(),
+        );
+    } else {
+        // a square: the symbol at the top left, the name at the bottom
+        draw_icon(p, Rect::new(r.x + 18.0, r.y + 18.0, 26.0, 26.0));
+        p.text(
+            name,
+            Rect::new(r.x + 18.0, r.bottom() - 44.0, r.w - 30.0, 30.0),
+            &TextStyle::new(14.0, white).semibold(),
+        );
+    }
+}
+
+/// The green add badge in a gallery control's corner (it shows while the pointer is on it).
+fn add_badge(p: &mut Painter, x: f32, y: f32) {
+    p.fill_circle(x, y + 1.0, 11.0, Color::black(0.18));
+    p.fill_circle(x, y, 10.5, Color::rgba(0.20, 0.78, 0.35, 1.0));
+    p.line(x - 5.0, y, x + 5.0, y, 2.2, Color::white(1.0));
+    p.line(x, y - 5.0, x, y + 5.0, 2.2, Color::white(1.0));
+}
+
+/// The gallery of controls in macOS 26's look (Edit Controls): a tall glass window beside the Control Center with "What's
+/// New" at the top, then the controls that can be added, each in its own shape with its name under it (the pointer on one
+/// shows a green add badge; a click adds it, or it can be dragged into the Control Center), and Done at the bottom.
+fn draw_gallery26(
+    p: &mut Painter,
+    win_w: f32,
+    hot: Option<Hit>,
+    missing: &[Ctl],
+    battery: Option<(u8, bool)>,
+    lay: &mut Lay,
+) -> Rect {
+    let white = Color::white(0.96);
+    let (w, h) = (560.0, 660.0);
+    let x = (win_w - 380.0 - w - 26.0).max(16.0);
+    let r = Rect::new(x, 54.0, w, h);
+    tile(p, lay, r, 30.0, false);
+    // What's New: a card with a few words and a small picture of the Control Center
+    let wn = Rect::new(r.x + 18.0, r.y + 18.0, r.w - 36.0, 150.0);
+    p.fill_rounded(wn, 20.0, Color::white(0.09));
+    p.text(
+        "What\u{2019}s New",
+        Rect::new(wn.x + 18.0, wn.y + 14.0, 250.0, 24.0),
+        &TextStyle::new(17.0, white).semibold(),
+    );
+    p.text(
+        "Control Center is more flexible than ever \u{2014} resize and rearrange items to customize and access what \
+         matters most to you. Click a control below or drag it into Control Center.",
+        Rect::new(wn.x + 18.0, wn.y + 42.0, wn.w * 0.52, 100.0),
+        &TextStyle::new(12.5, Color::white(0.82)).top().wrap(),
+    );
+    let pic = Rect::new(wn.right() - 16.0 - 200.0, wn.y + 16.0, 200.0, wn.h - 32.0);
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(pic, 12.0)) {
+        p.fill_geometry_vgrad(
+            &g,
+            pic.y,
+            pic.bottom(),
+            &[(0.0, Color::rgba(0.36, 0.62, 0.78, 1.0)), (1.0, Color::rgba(0.66, 0.30, 0.60, 1.0))],
+        );
+    }
+    p.fill_rounded(Rect::new(pic.x + 6.0, pic.y + 5.0, pic.w - 12.0, 3.0), 1.5, Color::white(0.45));
+    for row in 0..4 {
+        for col in 0..3 {
+            let t = Rect::new(pic.right() - 64.0 + col as f32 * 19.0, pic.y + 14.0 + row as f32 * 17.0, 15.0, 13.0);
+            p.fill_rounded(t, 5.0, Color::white(0.55));
+        }
+    }
+    p.fill_rounded(Rect::new(pic.cx() - 40.0, pic.bottom() - 13.0, 80.0, 8.0), 4.0, Color::white(0.38));
+    // the controls that can be added
+    let head_y = wn.bottom() + 16.0;
+    p.text(
+        "Suggestions",
+        Rect::new(r.x + 22.0, head_y, 300.0, 22.0),
+        &TextStyle::new(14.0, Color::rgba(0.60, 0.78, 1.0, 1.0)).semibold(),
+    );
+    let area = Rect::new(r.x + 14.0, head_y + 32.0, r.w - 28.0, r.bottom() - 62.0 - (head_y + 32.0));
+    if missing.is_empty() {
+        p.text(
+            "Everything is already in Control Center",
+            Rect::new(area.x + 8.0, area.y + 8.0, area.w, 20.0),
+            &TextStyle::new(13.0, Color::white(0.55)),
+        );
+    }
+    let dims: Vec<(usize, usize)> = missing.iter().map(|&c| ctl_dims(c, gal_size(c))).collect();
+    let spots = pack(&dims, 4, 40);
+    let rows = spots.iter().zip(&dims).filter_map(|(s, d)| s.map(|(_, row)| row + d.1)).max().unwrap_or(0);
+    let cw = area.w / 4.0;
+    let label_h = 34.0;
+    // (many controls: everything gets a little smaller so they all fit)
+    let full_rh = cw - 18.0 + label_h;
+    let k = if rows > 0 { (area.h / (rows as f32 * full_rh)).clamp(0.55, 1.0) } else { 1.0 };
+    let u = (cw - 18.0) * k;
+    let rh = u + label_h;
+    for (i, c) in missing.iter().enumerate() {
+        let Some((col, row)) = spots[i] else { continue };
+        let (dw, dh) = dims[i];
+        let cell = Rect::new(area.x + col as f32 * cw, area.y + row as f32 * rh, dw as f32 * cw, dh as f32 * rh);
+        let tr = if dw == 1 && dh == 1 {
+            Rect::centered(cell.cx(), cell.y + u * 0.5, u, u)
+        } else {
+            Rect::new(cell.x + 9.0 * k, cell.y, cell.w - 18.0 * k, dh as f32 * rh - label_h)
+        };
+        if tr.bottom() > area.bottom() + 2.0 {
+            continue;
+        }
+        let hk = Hit::Row(2 + i);
+        let lit = hot == Some(hk);
+        gal_preview(p, lay, *c, tr, battery, lit);
+        let (_, name, _, _) = ctl_info(*c, battery);
+        p.text(
+            name,
+            Rect::new(cell.x + 2.0, tr.bottom() + 4.0, cell.w - 4.0, label_h - 4.0),
+            &TextStyle::new(11.5, Color::white(0.88)).center().top().wrap(),
+        );
+        if lit {
+            let off = tr.w.min(tr.h) * 0.146 + 1.0;
+            add_badge(p, tr.x + off, tr.y + off);
+        }
+        lay.hits.push((Rect::new(cell.x, cell.y, cell.w, tr.h + label_h), hk));
+    }
+    // the bottom: what to do, and Done
+    let foot = r.bottom() - 50.0;
+    p.fill_rounded(Rect::new(r.x + 22.0, foot - 6.0, r.w - 44.0, 1.0), 0.5, Color::white(0.10));
+    p.text(
+        "Click a control, or drag it to place it in Control Center",
+        Rect::new(r.x + 22.0, foot, r.w - 150.0, 34.0),
+        &TextStyle::new(12.0, Color::white(0.58)),
+    );
+    let done = Rect::new(r.right() - 22.0 - 84.0, foot + 3.0, 84.0, 28.0);
+    let lit = hot == Some(Hit::DoneC);
+    p.fill_rounded(done, 14.0, if lit { Color::rgba(1.0, 0.86, 0.32, 1.0) } else { ACCENT26 });
+    p.text("Done", done, &TextStyle::new(13.5, Color::rgba(0.10, 0.08, 0.02, 1.0)).semibold().center());
+    lay.hits.push((done, Hit::DoneC));
+    r
+}
+
+/// The control being dragged out of the gallery, lifted under the pointer.
+fn draw_gal_ghost(p: &mut Painter, lay: &mut Lay, c: Ctl, x: f32, y: f32, battery: Option<(u8, bool)>) {
+    let (dw, dh) = ctl_dims(c, gal_size(c));
+    let w = dw as f32 * CC_COLW + (dw - 1) as f32 * CC_COLG;
+    let h = dh as f32 * CC_ROWH + (dh - 1) as f32 * CC_ROWG;
+    let r = Rect::centered(x, y, w, h);
+    let rad = if dw > 1 && dh > 1 { 26.0 } else { w.min(h) * 0.5 };
+    let a0 = p.alpha;
+    p.alpha = a0 * 0.95;
+    let prev = p.push_scale(1.06, x, y);
+    p.shadow(r.translate(0.0, 6.0), rad, 0.35);
+    gal_preview(p, lay, c, r, battery, true);
+    p.pop_local(prev);
+    p.alpha = a0;
+}
+
+/// The thin slider of macOS 26's Control Center: a slim track, filled with white up to the value, no knob (a little
+/// thicker while it is dragged).
+fn thin_slider(p: &mut Painter, track: Rect, v: f32, dragged: bool) {
+    let h = if dragged { 10.0 } else { 6.5 };
+    let t = Rect::new(track.x, track.cy() - h * 0.5, track.w, h);
+    p.fill_rounded(t, h * 0.5, Color::white(0.24));
+    let fw = (t.w * v.clamp(0.0, 1.0)).max(h);
+    p.fill_rounded(Rect::new(t.x, t.y, fw, h), h * 0.5, Color::white(0.95));
+}
+
 /// The kind of control the gallery shows (its side bar).
 static GAL_KIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2660,6 +2870,7 @@ impl MenuBar {
         TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_one_pass(self.cfg.glass_shader);
+        CC26.store(self.cfg.cc26, Ordering::Relaxed);
         crate::glasscap::set_lite(self.cfg.glass_lite);
         // (a panel or a pop-up open: its glass shows the desktop widgets)
         crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());
@@ -2953,17 +3164,45 @@ impl MenuBar {
                         if pn == Panel::ClockEdit {
                             draw_clock_panel(&mut p, win_w, None, &wids, true, battery, ram_sum, &mut lay);
                         } else {
-                            draw_control(&mut p, win_w, None, volume, brightness, &ctls, true, battery, &mut lay);
+                            draw_control(
+                                &mut p,
+                                win_w,
+                                if cc26() { hot } else { None },
+                                volume,
+                                brightness,
+                                &ctls,
+                                true,
+                                battery,
+                                &mut lay,
+                            );
                         }
                         let behind = lay.panel;
-                        lay.hits.clear();
-                        lay.tracks.clear();
+                        // (macOS 26: its controls can still be removed and moved while the gallery is open)
+                        if !(cc26() && pn == Panel::AddCtl) {
+                            lay.hits.clear();
+                            lay.tracks.clear();
+                        }
                         if pn == Panel::AddCtl {
                             // the gallery: a glass window beside the Control Center (it fades in)
                             p.set_local(1.0, 0.0, 0.0, 0.0, dy);
                             p.alpha = fa;
-                            let gr = draw_gallery(&mut p, win_w, hot, &gal, battery, &mut lay);
+                            let gr = if cc26() {
+                                // (macOS 26: the gallery slides in from the left as it fades in)
+                                p.set_local(1.0, 0.0, 0.0, -36.0 * (1.0 - fa), dy);
+                                if let Ok(mut g) = CC_AREA.lock() {
+                                    *g = Some(behind);
+                                }
+                                draw_gallery26(&mut p, win_w, hot, &gal, battery, &mut lay)
+                            } else {
+                                draw_gallery(&mut p, win_w, hot, &gal, battery, &mut lay)
+                            };
                             lay.panel = behind.union(&gr);
+                            // (a control dragged out of the gallery, under the pointer)
+                            if let Some((c, gx, gy)) = GAL_GHOST.lock().ok().and_then(|g| *g) {
+                                p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
+                                p.alpha = 1.0;
+                                draw_gal_ghost(&mut p, &mut lay, c, gx, gy, battery);
+                            }
                         } else {
                             // (the widget gallery: the same glass window as the Control Center's, beside the widgets)
                             p.set_local(1.0, 0.0, 0.0, 0.0, dy);
@@ -4061,10 +4300,18 @@ impl MenuBar {
             }
             Hit::EditControls => {
                 self.cedit = true;
+                // (macOS 26: the gallery opens beside it at once)
+                if cc26() {
+                    self.go_to(Panel::AddCtl, false);
+                }
                 self.relayout();
             }
             Hit::DoneC => {
-                if self.open == Some(Panel::AddCtl) {
+                if self.open == Some(Panel::AddCtl) && cc26() {
+                    // (macOS 26: Done in the gallery ends editing)
+                    self.cedit = false;
+                    self.go_to(Panel::Control, false);
+                } else if self.open == Some(Panel::AddCtl) {
                     // (the gallery's Done: back to the Control Center, still editing)
                     self.go_to(Panel::Control, false);
                 } else {
@@ -4250,6 +4497,35 @@ impl MenuBar {
                 if self.pointer_near() {
                     self.away = None;
                 }
+                // (macOS 26: a control pulled out of the gallery follows the pointer)
+                if cc26() && self.open == Some(Panel::AddCtl) {
+                    let dragging = GAL_GHOST.lock().map(|g| g.is_some()).unwrap_or(false);
+                    if dragging {
+                        if let Ok(mut g) = GAL_GHOST.lock() {
+                            if let Some(gh) = g.as_mut() {
+                                gh.1 = x;
+                                gh.2 = y;
+                            }
+                        }
+                        self.redraw(gfx);
+                        return Some(LRESULT(0));
+                    }
+                    if let (Some(Hit::Row(k)), Some((px, py, _))) =
+                        (self.pressed, PRESS_AT.lock().ok().and_then(|g| *g))
+                    {
+                        let missing = self.missing_ctls();
+                        if k >= 2 && k - 2 < missing.len() && (x - px).abs() + (y - py).abs() > 6.0 {
+                            if let Ok(mut g) = GAL_GHOST.lock() {
+                                *g = Some((missing[k - 2], x, y));
+                            }
+                            unsafe {
+                                let _ = SetCapture(self.hwnd);
+                            }
+                            self.redraw(gfx);
+                            return Some(LRESULT(0));
+                        }
+                    }
+                }
                 if let Some((h, track)) = self.drag {
                     let v = self.slider_value(track, x, y);
                     self.drag_value = v;
@@ -4370,6 +4646,30 @@ impl MenuBar {
             WM_LBUTTONUP => {
                 let (x, y) = self.point(lp);
                 PRESS_DOWN.store(false, Ordering::Relaxed);
+                // (macOS 26: a control dropped on the Control Center is added there, before the control it is dropped on)
+                let ghost = GAL_GHOST.lock().ok().and_then(|mut g| g.take());
+                if let Some((c, _, _)) = ghost {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.pressed = None;
+                    let area = CC_AREA.lock().ok().and_then(|g| *g);
+                    if area.is_some_and(|a| a.expand(20.0).contains(x, y)) && !self.ctls.iter().any(|(k, _)| *k == c) {
+                        let at = match self.hit_at(x, y) {
+                            Some(Hit::Tile(b)) => b.min(self.ctls.len()),
+                            _ => self.ctls.len(),
+                        };
+                        let mut v = self.ctls.clone();
+                        v.insert(at, (c, gal_size(c)));
+                        if fits_ctl(&v) {
+                            self.ctls = v;
+                            self.save_layout();
+                        }
+                    }
+                    self.relayout();
+                    self.redraw(gfx);
+                    return Some(LRESULT(0));
+                }
                 let was_drag = crate::toasts::dragging();
                 crate::toasts::release();
                 self.take_toast_cmds();
@@ -4963,10 +5263,15 @@ impl MenuBar {
             if k >= 2 && k < 2 + missing.len() {
                 let c = missing[k - 2];
                 let mut v = self.ctls.clone();
-                v.push((c, ctl_sizes(c)[0]));
+                v.push((c, if cc26() { gal_size(c) } else { ctl_sizes(c)[0] }));
                 if fits_ctl(&v) {
                     self.ctls = v;
                     self.save_layout();
+                    // (macOS 26: the gallery stays open for the next one)
+                    if cc26() {
+                        self.relayout();
+                        return;
+                    }
                     self.go_to(Panel::Control, true);
                     return;
                 }
@@ -5812,7 +6117,7 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
     // (as in the screenshot: on is a white circle with the symbol in colour)
     let (fill, ink) = if on {
         if blue_ink {
-            (white, BLUE)
+            (white, if cc26() { ACCENT26 } else { BLUE })
         } else {
             (white, Color::rgba(0.10, 0.10, 0.12, 1.0))
         }
@@ -5835,9 +6140,17 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
 
 /// What a tile looks like while the controls are being edited: a remove badge in its corner.
 fn edit_chrome(p: &mut Painter, lay: &mut Lay, r: Rect, rad: f32, remove: Hit) {
-    p.fill_rounded(r, rad, Color::white(0.05));
     let off = r.w.min(r.h) * 0.146 + 1.0;
     let (bx, by) = (r.x + off, r.y + off);
+    // (macOS 26: the tile stays as it is; a light grey badge with a dark minus sits on its corner)
+    if cc26() {
+        p.fill_circle(bx, by + 1.0, 11.0, Color::black(0.20));
+        p.fill_circle(bx, by, 10.5, Color::rgba(0.88, 0.88, 0.90, 0.97));
+        p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::rgba(0.20, 0.20, 0.22, 1.0));
+        lay.hits.push((Rect::centered(bx, by, 28.0, 28.0), remove));
+        return;
+    }
+    p.fill_rounded(r, rad, Color::white(0.05));
     p.fill_circle(bx, by, 11.0, Color::rgba(0.12, 0.12, 0.14, 0.96));
     p.stroke_circle(bx, by, 10.5, 1.0, Color::white(0.35));
     p.line(bx - 5.0, by, bx + 5.0, by, 2.2, Color::white(0.95));
@@ -5905,7 +6218,7 @@ fn draw_ctl(
 ) {
     let white = Color::white(0.97);
     let title = TextStyle::new(17.5, white).semibold();
-    let subst = TextStyle::new(14.5, Color::white(0.55)).medium();
+    let subst = TextStyle::new(14.5, Color::white(if cc26() { 0.78 } else { 0.55 })).medium();
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
     // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
@@ -6002,16 +6315,20 @@ fn draw_ctl(
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = crate::modules::widgets::GLASS_GREY;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
-                crate::modules::widgets::glass_slider(
-                    p,
-                    track,
-                    v,
-                    cc_lift(h),
-                    fill,
-                    track_bg,
-                    (28.0, 20.0),
-                    TILE_BEHIND,
-                );
+                if cc26() {
+                    thin_slider(p, track, v, drag);
+                } else {
+                    crate::modules::widgets::glass_slider(
+                        p,
+                        track,
+                        v,
+                        cc_lift(h),
+                        fill,
+                        track_bg,
+                        (28.0, 20.0),
+                        TILE_BEHIND,
+                    );
+                }
                 p.icon(small, Rect::centered(r.x + 25.0, track.cy(), 17.0, 17.0), Color::white(0.8));
                 p.icon(big, Rect::centered(track.right() + 22.0, track.cy(), 22.0, 22.0), Color::white(0.8));
                 if c == Ctl::Sound {
@@ -6028,16 +6345,20 @@ fn draw_ctl(
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = crate::modules::widgets::GLASS_GREY;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
-                crate::modules::widgets::glass_slider(
-                    p,
-                    track,
-                    v,
-                    cc_lift(h),
-                    fill,
-                    track_bg,
-                    (28.0, 20.0),
-                    TILE_BEHIND,
-                );
+                if cc26() {
+                    thin_slider(p, track, v, drag);
+                } else {
+                    crate::modules::widgets::glass_slider(
+                        p,
+                        track,
+                        v,
+                        cc_lift(h),
+                        fill,
+                        track_bg,
+                        (28.0, 20.0),
+                        TILE_BEHIND,
+                    );
+                }
                 p.icon(
                     if c == Ctl::Sound {
                         if v <= 0.01 {
@@ -6100,11 +6421,17 @@ fn draw_ctl(
         }
         _ => {
             let (icon, name, subtitle, on) = ctl_info(c, battery);
-            let blue_ink = matches!(c, Ctl::Wifi | Ctl::Bluetooth);
+            let blue_ink = matches!(c, Ctl::Wifi | Ctl::Bluetooth) || (cc26() && c == Ctl::AirDrop);
             match sz {
                 Sz::S => {
                     let ink = match (on, blue_ink) {
-                        (true, true) => BLUE,
+                        (true, true) => {
+                            if cc26() {
+                                ACCENT26
+                            } else {
+                                BLUE
+                            }
+                        }
                         (true, false) => Color::rgba(0.10, 0.10, 0.12, 1.0),
                         _ => white,
                     };
@@ -6181,7 +6508,37 @@ fn draw_control(
     let y = bottom + 17.5;
     let lit = |h: Hit| hot == Some(h);
     let end;
-    if edit {
+    if edit && cc26() {
+        // macOS 26: the free places of the grid show as faint glass circles (two more rows under the controls); the gallery
+        // beside the Control Center has Done
+        let mut used = vec![false; 4 * CC_ROWS];
+        let mut last = 0usize;
+        for (i, spot) in spots.iter().enumerate() {
+            let Some((col, row)) = *spot else { continue };
+            let (w, h) = sizes[i];
+            for rr in row..(row + h).min(CC_ROWS) {
+                for cc in col..(col + w).min(4) {
+                    used[rr * 4 + cc] = true;
+                }
+            }
+            last = last.max(row + h);
+        }
+        let rows = (last + 2).min(CC_ROWS);
+        let mut slot_bottom = bottom;
+        for row in 0..rows {
+            for col in 0..4 {
+                if used[row * 4 + col] {
+                    continue;
+                }
+                let r = cc_rect(x0, col, row, 1, 1);
+                p.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::white(0.13));
+                p.stroke_circle(r.cx(), r.cy(), r.w * 0.5 - 0.5, 1.0, Color::white(0.12));
+                slot_bottom = slot_bottom.max(r.bottom());
+            }
+        }
+        lay.add = Rect::new(x0 + 112.5, slot_bottom + 17.5, 137.5, 28.5);
+        end = slot_bottom + 10.0;
+    } else if edit {
         let add = Rect::new(x0 + 25.0, y, 150.0, 28.5);
         let done = Rect::new(x0 + 190.0, y, 147.5, 28.5);
         pill(p, lay, add, "Add Control", lit(Hit::AddCtl), Hit::AddCtl);

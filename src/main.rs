@@ -5,6 +5,7 @@
 mod alcove;
 mod anim;
 mod app;
+mod appswitch;
 mod bloom;
 mod bus;
 mod claude;

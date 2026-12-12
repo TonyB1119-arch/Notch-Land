@@ -231,6 +231,8 @@ pub struct Hotkeys {
     /// The window switcher (replaces Alt+Tab): a row of the open windows with a picture of each; Tab or the
     /// arrow keys choose, Enter or letting go of Alt opens. Shift added to these keys goes backwards.
     pub launcher_switch: String,
+    /// The app's own Alt+Tab switcher (off: Windows' own Alt+Tab).
+    pub custom_switch: bool,
     /// Swipe three fingers sideways on a precision touchpad to open the window switcher and move through it;
     /// lifting the fingers opens the chosen window. Turn off Windows' own three-finger gestures first. Needs a restart.
     pub switch_swipe: bool,
@@ -258,6 +260,7 @@ impl Default for Hotkeys {
             launcher_ai: "Win+G".into(),
             launcher_run: "Win+R".into(),
             launcher_switch: "Alt+Tab".into(),
+            custom_switch: true,
             switch_swipe: true,
             window_max: "Win+F".into(),
             window_close: "Win+Q".into(),
@@ -610,6 +613,9 @@ pub struct LauncherCfg {
     /// The launcher looks like macOS 27's Spotlight with Siri: one black pill, the results drop out of it, and
     /// search and Gemini are one thing (Gemini dressed as Siri).
     pub mac27: bool,
+    /// The app switcher (Alt+Tab) in macOS 26's look: big app icons on liquid glass, the chosen one in an outline (off: the
+    /// launcher's switcher).
+    pub switch26: bool,
     /// Mac 27: how bright the chosen row's edge is (0..1), and how far it runs from the top left and the
     /// bottom right corner (0.1..1).
     pub glow: f32,
@@ -696,6 +702,7 @@ impl Default for LauncherCfg {
             alcove: true,
             island_style: false,
             mac27: false,
+            switch26: true,
             glow: 0.4,
             glow_reach: 0.5,
             blur_bar: 0.65,
@@ -793,6 +800,9 @@ pub struct MenubarCfg {
     pub tahoe_glass: bool,
     /// The live glass drawn by one small shader on the graphics card (much lighter; off: Direct2D's own effects, as before).
     pub glass_shader: bool,
+    /// The Control Center as in macOS 26's video: its edit mode with the gallery beside it, thin sliders and its colours (off: the
+    /// look before).
+    pub cc26: bool,
     /// Liquid glass on the bar, its panels, the launcher, the dock and the pop-ups (off: plain blur; the desktop widgets
     /// keep theirs either way).
     pub liquid_glass: bool,
@@ -821,6 +831,7 @@ impl Default for MenubarCfg {
             thick_glass: true,
             tahoe_glass: true,
             glass_shader: true,
+            cc26: true,
             liquid_glass: true,
             glass_lite: true,
             corner_tl: "off".into(),

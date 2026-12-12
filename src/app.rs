@@ -790,6 +790,8 @@ pub struct App {
     /// Settings, in a window of its own (while that window is open).
     settings_win: Option<crate::settings_win::SettingsWin>,
     radial: Option<crate::radial::Radial>,
+    /// The macOS 26 app switcher (Alt+Tab; made the first time it is used).
+    appswitch: Option<crate::appswitch::AppSwitch>,
     /// The clipboard bar along the bottom of the screen (built the first time its hotkey is pressed).
     clipbar: Option<crate::clipbar::ClipBar>,
     mission: Option<crate::mission::Mission>,
@@ -950,6 +952,7 @@ impl App {
             launcher: None,
             settings_win: None,
             radial: None,
+            appswitch: None,
             clipbar: None,
             mission: None,
             snip: None,
@@ -2561,7 +2564,7 @@ impl App {
                 self.cfg.hotkeys.window_close.as_str(),
                 self.cfg.hotkeys.radial.as_str(),
                 self.cfg.hotkeys.launcher_run.as_str(),
-                self.cfg.hotkeys.launcher_switch.as_str(),
+                if self.cfg.hotkeys.custom_switch { self.cfg.hotkeys.launcher_switch.as_str() } else { "" },
             ],
         );
         self.hotkeys = ok;
@@ -4879,6 +4882,19 @@ impl App {
         if self.alcove_launch(if back { "switch-back" } else { "switch" }) {
             return;
         }
+        // (the macOS 26 switcher: its own row of app icons on liquid glass)
+        if self.cfg.launcher.switch26 {
+            if self.appswitch.is_none() {
+                match crate::appswitch::AppSwitch::new(&self.gfx, self.host.compositor.clone()) {
+                    Ok(s) => self.appswitch = Some(s),
+                    Err(e) => log!("app switcher failed to start: {e}"),
+                }
+            }
+            if let Some(s) = self.appswitch.as_mut() {
+                s.step(&self.gfx, self.cfg.appearance.scale, back);
+                return;
+            }
+        }
         let Some(scale) = self.launcher_ready() else {
             return;
         };
@@ -4894,6 +4910,11 @@ impl App {
             self.launcher_switch(steps < 0);
         }
         // (in the Alcove look its own switcher opens it; otherwise the launcher's)
+        if end {
+            if let Some(s) = self.appswitch.as_mut() {
+                s.finish();
+            }
+        }
         if end && !self.alcove_launch("switch-end") {
             if let Some(l) = self.launcher.as_mut() {
                 l.windows_finish();
@@ -5077,6 +5098,12 @@ impl App {
             l.configure(cfg);
             l.toggle(&self.gfx, scale);
         }
+    }
+
+    /// Messages for the app switcher's own window.
+    pub fn appswitch_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let s = self.appswitch.as_mut()?;
+        s.handle(&self.gfx, msg, wp, lp)
     }
 
     /// Messages for the radial menu's own window.
