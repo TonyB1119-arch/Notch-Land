@@ -73,6 +73,10 @@ fn grab_at(x: i32, y: i32, w: i32, h: i32, ox: i32, oy: i32) -> Option<Shot> {
                 let mut shot = None;
                 if !bits.is_null() {
                     let old = SelectObject(hdc, HGDIOBJ(bmp.0));
+                    crate::glasscap::diag(format_args!(
+                        "an old-style screen copy, {w} x {h} at {x}, {y} (thread {})",
+                        std::thread::current().name().unwrap_or("main")
+                    ));
                     let ok = BitBlt(hdc, 0, 0, w, h, Some(screen), x, y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)).is_ok();
                     if ok {
                         let len = w as usize * h as usize;
@@ -1220,6 +1224,10 @@ fn grab_small(x: i32, y: i32, w: i32, h: i32, lw: i32, lh: i32) -> Option<Vec<u8
                 if !bits.is_null() {
                     let old = SelectObject(hdc, HGDIOBJ(bmp.0));
                     let _ = SetStretchBltMode(hdc, HALFTONE);
+                    crate::glasscap::diag(format_args!(
+                        "an old-style screen copy (small), {w} x {h} at {x}, {y} (thread {})",
+                        std::thread::current().name().unwrap_or("main")
+                    ));
                     let _ = StretchBlt(hdc, 0, 0, lw, lh, Some(screen), x, y, w, h, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
                     let len = lw as usize * lh as usize * 4;
                     got = Some(std::slice::from_raw_parts(bits as *const u8, len).to_vec());
