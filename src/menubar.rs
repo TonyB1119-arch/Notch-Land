@@ -435,6 +435,11 @@ pub(crate) fn tahoe_glass() -> bool {
 /// The macOS 26 rim, as real glass: a fine line of light at the edge, brightest where it faces the light (the top left)
 /// and again on the far side, a soft glow inside it where the glass curves down, and only a breath of shadow outside.
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
+    // (the clear look: Apple's rim, as measured: no shadow outside, a fine line of light, stronger over a light screen)
+    if clear_glass() {
+        p.glass_rim(r, rad, 0.35 + 0.6 * cc_light(), cc_light_dir(r));
+        return;
+    }
     for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
         p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
     }
@@ -494,19 +499,11 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
 
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
     let k = cc_light();
-    // (as Apple's: the glass only a touch darker than what is behind it, never milky)
-    p.fill_rounded(r, rad, Color::black(0.04 + 0.06 * k));
-    // (the macOS 26 look: a lighter, milky body over the live glass, brightest at the top)
-    if tahoe_glass() && crate::glasscap::running() {
-        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
-            p.fill_geometry_vgrad(
-                &g,
-                r.y,
-                r.bottom(),
-                &[(0.0, Color::white(0.05)), (0.5, Color::white(0.02)), (1.0, Color::white(0.03))],
-            );
-        }
-    }
+    // (Apple's tint, as measured on its Control Center: what is behind is drawn toward a soft grey, a light one over a
+    // dark screen and a dark one over a light screen)
+    let kk = k * k * k;
+    let g = 0.58 + (0.15 - 0.58) * kk;
+    p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
     if !crate::glasscap::running() {
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
@@ -2840,7 +2837,8 @@ impl MenuBar {
         // (a panel or a pop-up open: its glass shows the desktop widgets)
         crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());
         // (clear glass blurs more gently: 5 px instead of 8)
-        crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 8.0 } else { 8.0 });
+        // (Apple's measured blur on the clear glass, as in macOS 26's Control Center)
+        crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 5.5 } else { 8.0 });
         crate::glasscap::set_clear_bend(self.cfg.clear_glass);
         // (a fifth of a Control Center button, 78 dips)
         crate::glasscap::set_clear_band(30.0 * self.scale);

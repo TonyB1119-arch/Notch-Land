@@ -105,6 +105,8 @@ struct Maps {
     /// How much of the strong blur shows, top to bottom (all of it where the piece does not fade).
     grad: ID2D1Image,
     scale: f32,
+    /// How strong its rainbow is (1 = the settings'; the clear look's is fainter).
+    rainbow: f32,
 }
 
 struct Gpu {
@@ -286,11 +288,19 @@ static CLEAR_BEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// How much the clear look's corners spread what is behind them along the rim (the best match to the screenshot).
 const CLEAR_SPREAD: f32 = 0.0;
 
-/// The clear look's bend: Snell's law through a squircle bevel (glass 1.5) comes out as about (1 - depth)^3.5.
-const CLEAR_EXP: f32 = 3.5;
+/// The clear look, as measured on Apple's Control Center: right at the rim the glass shows what lies this share of the
+/// piece's shorter side further in (past the middle, so the far side shows there, turned round and small)...
+const CLEAR_REACH: f32 = 0.8;
 
-/// The clear look's pull right at the rim, as a share of its strip (the Wacos recording: 28 px over 30 px).
-const CLEAR_RIM: f32 = 0.93;
+/// ...over a band this share of the shorter side...
+const CLEAR_DEPTH: f32 = 0.3;
+
+/// ...easing to nothing as (1 - depth)^this, so the middle shows what is behind exactly.
+const CLEAR_CURVE: f32 = 2.0;
+
+/// A big piece's edge is as thick as a Control Center button's (this many times the widest band), so a menu's rim does
+/// not show the whole menu.
+const CLEAR_THICK: f32 = 2.4;
 
 /// The clear look's band at most (screen pixels): a fifth of a Control Center button.
 static CLEAR_BAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x41BB_3333); // 23.4
@@ -404,6 +414,9 @@ pub fn set_stretch_fringe(stretch: f32, fringe: f32) {
 fn stretch_q() -> i32 {
     (f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)) * 20.0).round() as i32
 }
+
+/// How strong the clear look's rainbow is, as a share of the settings' (Apple's Control Center shows only a faint one).
+const CLEAR_RAINBOW: f32 = 0.15;
 
 /// How far apart the three colours bend (0.08 at the strongest setting).
 fn split() -> f32 {
@@ -1467,7 +1480,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
-        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 7])> = Vec::with_capacity(pieces.len());
+        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 8])> = Vec::with_capacity(pieces.len());
         let mut began = false;
         // (where each piece looks, for the next picture's check; and one edge brush per picture, not one per piece)
         let mut areas: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pieces.len());
@@ -1576,7 +1589,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                 *pk,
                 Vector2 { X: x, Y: y },
                 m.crop.as_raw() as usize,
-                [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k],
+                [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
             ));
             if p.hwnd == probe_hwnd {
                 let area = (s1.2 - s1.0) * (s1.3 - s1.1);
@@ -1613,7 +1626,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         }
         let single = jobs.len() == 1;
         for (_, at, id, nums) in &jobs {
-            let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k] = *nums;
+            let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = *nums;
             let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
             let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
             // (the light blur under a fading piece is never stronger than the piece's own)
@@ -1623,12 +1636,12 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             for (ch, b) in gpu.bends.iter().enumerate() {
                 // (lighter mode: the one bend takes the middle colour's strength)
                 let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
-                let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * k));
+                let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * m_rainbow * k));
             }
             // (the one-pass shader: the same three bends, or the one)
             let one = gpu.one.as_ref().filter(|_| ONE_PASS.load(std::sync::atomic::Ordering::Relaxed));
             if let Some((fx, _)) = one {
-                let s = |k: f32| m_scale * mk * (1.0 + split() * k);
+                let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
                 crate::glassfx::set_scales_on(fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite);
             } // the same single piece as last frame: the effects are already set up for it
             if !(single && gpu.last.get() == *id) {
@@ -1696,7 +1709,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let cc = k4 == 8 || k4 == 9;
     // (the clear look: Wacos's refraction on the Control Center's glass)
     // (the clear look: the launcher too, its own blur and bottom stretch kept)
-    let clear = (cc || k4 == 4 || k4 == 5 || k4 == 7) && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
+    // (the clear look on every piece of live glass, only the Siri orb keeps its glass ball)
+    let clear = k4 != 3 && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
     // (the clear look: what lies inside is squeezed in toward the edge, the bend following the glass's curve, so lines lean
     // toward the nearest corner; no twist)
     let way = if clear { -1.0 } else { way };
@@ -1728,26 +1742,10 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     };
     // (the launcher: only a thin band at the edge bends, about 10 screen pixels, as in macOS 27)
     let band = if bottom || cc { band.min(22.0 / DOWN).max(1.0) } else { band };
-    // (the clear look: an 18 px band, or a quarter of a small piece)
-    let band = if clear {
-        // (a fifth of the piece, at most a fifth of a Control Center button)
-        let cap = f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN;
-        // (thick glass: the band grows with the piece's size, as thicker glass bends deeper: a small button (about
-        // 80 dips) keeps about the old band, a card about 1.4 times it, a big panel up to 1.9 times; a long thin piece
-        // counts as up to four times as long as it is tall)
-        let cap = if THICK.load(std::sync::atomic::Ordering::Relaxed) {
-            let (lo, hi) = (w.min(h), w.max(h));
-            let size = (lo * hi.min(4.0 * lo)).sqrt();
-            cap * (size / (cap * 2.667).max(1.0)).powf(0.6).clamp(0.55, 1.9)
-        } else {
-            cap
-        };
-        // (the macOS 26 look: a fifth wider, a deeper lens)
-        let cap = if TAHOE.load(std::sync::atomic::Ordering::Relaxed) { cap * 1.2 } else { cap };
-        cap.min(w.min(h) * 0.42).max(1.0)
-    } else {
-        band
-    };
+    // (the clear look: how thick the glass is, the piece's shorter side, at most a Control Center button's)
+    let deep =
+        (w.min(h)).min(f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN * CLEAR_THICK);
+    let band = if clear { (deep * CLEAR_DEPTH).max(1.0) } else { band };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);
     let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
@@ -1764,7 +1762,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let reach = if bottom || cc { reach * 1.2 } else { reach };
     // (the clear look: room for the squeeze and its turn)
     // (the clear look: room for the squeeze, its lean and the corners' spread, so none of it is cut off)
-    let reach = if clear { band * 1.3 } else { reach };
+    // (exactly as far as the glass looks, so the map holds it)
+    let reach = if clear { (deep * CLEAR_REACH + 1.0) / (WARP_GAIN * 1.35) } else { reach };
     // (the clear look: a plain squeeze, no turn)
     let shear_on = !orb && !twist;
     let gain = if shear_on { WARP_GAIN } else { 1.0 };
@@ -1801,7 +1800,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // (the bottom edge's stretch: the inside way's band)
     let sband = ((w.min(h) * DOWN * STRETCH_SHARE).min(band_px * 1.5) / DOWN).max(1.0);
     let rng = if bottom { rng.max(sband) } else { rng };
-    let margin = (rng * (1.0 + 2.0 * 0.08) + 2.0).ceil();
+    // (the clear look only looks inward: no room needed round the piece but for its blur)
+    let margin = if clear && !bottom { 2.0 } else { (rng * (1.0 + 2.0 * 0.08) + 2.0).ceil() };
     // a strong blur needs picture round the piece too, or its edges would fade
     let margin = margin.max((4.5 * blur_small + 2.0).ceil());
     let (cw, ch) = ((w + 2.0 * margin).ceil() as u32, (h + 2.0 * margin).ceil() as u32);
@@ -1872,11 +1872,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 // so words moving down stretch out and hang on at the rim before they are gone.
                 let u = 1.0 - k;
                 if clear {
-                    // (the clear look: Snell's law through a squircle bevel, about (1 - depth)^3.5, scaled to just short of
-                    // folding over, so it never creases; the pull is made 1.6 times stronger further on, hence / gain)
-                    // (the thick look: a gentler curve that reaches further in, as a rounder lens)
-                    let cexp = if THICK.load(std::sync::atomic::Ordering::Relaxed) { 2.8 } else { CLEAR_EXP };
-                    band * CLEAR_RIM * (1.0 - u).powf(cexp) / gain
+                    // (the clear look: how far in each pixel looks, the most at the rim; the pull is made 1.6 times
+                    // stronger further on, hence / gain)
+                    deep * CLEAR_REACH * (1.0 - u).powf(CLEAR_CURVE) / gain
                 } else {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
@@ -2027,6 +2025,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             mask: mask_b.cast()?,
             grad: grad_b.cast()?,
             scale: 2.0 * rng,
+            rainbow: if clear { CLEAR_RAINBOW } else { 1.0 },
         })
     }
 }
