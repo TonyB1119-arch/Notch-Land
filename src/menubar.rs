@@ -517,6 +517,36 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
     skin(p, r, rad, false);
 }
 
+/// Settings -> "Glass: grey tint": the clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and
+/// lightly dark, as the widgets under the clock), on every piece.
+static GREY_TINT: AtomicBool = AtomicBool::new(false);
+
+/// The clear glass's own colour, the same on every piece of glass: Apple's grey tint (it follows how light the screen
+/// behind is: a light grey over a dark screen, a dark one over a light screen; 42 of 255 over near-black, as Apple's),
+/// or with it off the look of the widgets under the clock: a light dark and a soft light toward the top.
+fn glass_fill(p: &Painter, r: Rect, rad: f32) {
+    if GREY_TINT.load(Ordering::Relaxed) {
+        let k = glass_light();
+        let kk = k * k * k;
+        let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
+        p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
+    } else {
+        p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a()));
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+            p.fill_geometry_vgrad(
+                &g,
+                r.y,
+                r.bottom(),
+                &[(0.0, Color::white(0.05)), (0.55, Color::white(0.012)), (1.0, Color::white(0.0))],
+            );
+        }
+    }
+}
+
+/// A menu's light dark on its clear glass, so its words read on any screen (the same whatever is behind the Control
+/// Center).
+const MENU_DARK: f32 = 0.10;
+
 /// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
 const TINT_DARK: f32 = 0.47;
 
@@ -539,12 +569,8 @@ pub(crate) fn with_light<T>(k: Option<f32>, f: impl FnOnce() -> T) -> T {
     out
 }
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
-    let k = glass_light();
-    // (Apple's tint, as measured on its Control Center: what is behind is drawn toward a soft grey, a light one over a
-    // dark screen and a dark one over a light screen; over a near-black screen it comes out at 42 of 255, as Apple's)
-    let kk = k * k * k;
-    let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
-    p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
+    // (the glass's own colour: the same on every piece, grey or not as set)
+    glass_fill(p, r, rad);
     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
     if !crate::glasscap::running() {
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
@@ -2871,6 +2897,7 @@ impl MenuBar {
         crate::glasscap::set_glass_all(self.cfg.liquid_glass);
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
         TAHOE_GLASS.store(self.cfg.tahoe_glass, Ordering::Relaxed);
+        GREY_TINT.store(self.cfg.grey_tint, Ordering::Relaxed);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_one_pass(self.cfg.glass_shader);
         CC26.store(self.cfg.cc26, Ordering::Relaxed);
@@ -3349,11 +3376,12 @@ impl MenuBar {
             .map(|(i, (r, rad, _))| {
                 if i >= knob_from {
                     6
-                } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad)
-                    || lay.menus.iter().any(|(q, qr)| q == r && qr == rad)
-                {
+                } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) {
                     // (clearer than Windows' blur: the app's own light blur, with rich colour)
                     8
+                } else if lay.menus.iter().any(|(q, qr)| q == r && qr == rad) {
+                    // (a menu: the same glass, with Apple's thin edge)
+                    9
                 } else {
                     0
                 }
@@ -5937,7 +5965,7 @@ fn dropdown(
     let panel = Rect::new(x, top, w, h);
     if clear_glass() {
         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
-        p.fill_rounded(panel, MENU_R, Color::black(0.12 + 0.22 * cc_light()));
+        p.fill_rounded(panel, MENU_R, Color::black(MENU_DARK));
         glass_skin_bare(p, panel, MENU_R);
     } else {
         p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
@@ -6806,15 +6834,20 @@ fn draw_wid(
     let green = MONO;
     bglass(lay, r, 36.0);
     lay.rims.push((r, 36.0));
-    p.fill_rounded(r, 36.0, Color::rgba(0.0, 0.0, 0.0, card_a()));
-    // (a smooth light toward the top, with no step halfway down)
-    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, 36.0)) {
-        p.fill_geometry_vgrad(
-            &g,
-            r.y,
-            r.bottom(),
-            &[(0.0, Color::white(0.05)), (0.55, Color::white(0.012)), (1.0, Color::white(0.0))],
-        );
+    // (the same glass as every other piece: grey or not as set)
+    if clear_glass() {
+        glass_fill(p, r, 36.0);
+    } else {
+        p.fill_rounded(r, 36.0, Color::rgba(0.0, 0.0, 0.0, card_a()));
+        // (a smooth light toward the top, with no step halfway down)
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, 36.0)) {
+            p.fill_geometry_vgrad(
+                &g,
+                r.y,
+                r.bottom(),
+                &[(0.0, Color::white(0.05)), (0.55, Color::white(0.012)), (1.0, Color::white(0.0))],
+            );
+        }
     }
     // (the thick look's rim on the notification center's widgets)
     if thick_glass() && !swollen(r) {

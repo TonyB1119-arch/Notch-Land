@@ -438,7 +438,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 67] = [
+const DOCK_MAP: [(u8, u8); 68] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -506,6 +506,7 @@ const DOCK_MAP: [(u8, u8); 67] = [
     (2, 4),
     (1, 22),
     (1, 23),
+    (2, 5),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2009,6 +2010,14 @@ impl Settings {
             self.cfg.menubar.clear_glass,
             "menubar",
             "clear_glass",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 67, page),
+            "Glass: grey tint (the glass drawn toward a soft grey, as Apple's; off: clear and lightly dark) everywhere",
+            self.cfg.menubar.grey_tint,
+            "menubar",
+            "grey_tint",
         );
         toggle_row(
             ui,

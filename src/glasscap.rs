@@ -1248,6 +1248,8 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
                 7 => 7,
                 // the Control Center's frosted glass (8: only what is under it; 9: Apple's way)
                 8 => 8 + out,
+                // (a menu: the same, with a thin edge however long the list is)
+                9 => 8 + out + if CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) { 64 } else { 0 },
                 _ => out,
             },
         // how much the launcher's own blur blurs (in hundredths)
@@ -1686,6 +1688,10 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
 /// bent picture shows (all of it at the rim, fading to none where the band ends, so it melts into Windows' own
 /// blur). The edge is shaped like a rounded glass rim seen from above: flat (no bend) where the band starts, curving
 /// ever faster toward the edge, so what lies past the rim is squeezed into a thin sliver right at it.
+/// How thick a menu's clear glass is at most (screen pixels): its edge band is a third of it, so only a thin edge
+/// bends, as on Apple's menus.
+const MENU_DEEP: f32 = 18.0;
+
 fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // the results fading down (1 gently, 2 to a light blur), and the style under it
     let fade = (key[4] / 16) % 4;
@@ -1745,6 +1751,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // (the clear look: how thick the glass is, the piece's shorter side, at most a Control Center button's)
     let deep =
         (w.min(h)).min(f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN * CLEAR_THICK);
+    // (a menu: Apple's thin edge, the same on a long list as on a short one)
+    let deep = if clear && cc && (key[4] / 64) % 64 == 1 { deep.min(MENU_DEEP / DOWN) } else { deep };
     let band = if clear { (deep * CLEAR_DEPTH).max(1.0) } else { band };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);

@@ -793,6 +793,9 @@ pub struct MenubarCfg {
     pub mac_hud: bool,
     /// The Control Center, the volume pop-up and the Sound mixer as clear glass (a hairline edge, a gentle blur).
     pub clear_glass: bool,
+    /// The clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and lightly dark, as the widgets
+    /// under the clock), on every piece of glass.
+    pub grey_tint: bool,
     /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
     pub thick_glass: bool,
     /// The macOS 26 look, on top of the thick look: a rainbow at the edges, a brighter double rim, a lighter, milkier body and
@@ -828,6 +831,7 @@ impl Default for MenubarCfg {
             cc_rims: false,
             mac_hud: true,
             clear_glass: true,
+            grey_tint: false,
             thick_glass: true,
             tahoe_glass: true,
             glass_shader: true,
