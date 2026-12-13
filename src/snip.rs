@@ -490,9 +490,26 @@ impl Snip {
                         p.fill_rounded(Rect::new(0.0, r.bottom(), sw, (sh - r.bottom()).max(0.0)), 0.0, veil);
                         p.fill_rounded(Rect::new(0.0, r.y, r.x, r.h), 0.0, veil);
                         p.fill_rounded(Rect::new(r.right(), r.y, (sw - r.right()).max(0.0), r.h), 0.0, veil);
-                        p.stroke_rounded(r.expand(0.5), 0.0, 1.6, Color::white(0.96));
-                        for (cx, cy) in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
-                            p.fill_circle(cx, cy, 4.5, Color::white(0.98));
+                        // (macOS 27's visual intelligence: a soft violet glow round the area, a crisp white edge and
+                        // eight round handles)
+                        for (i, a) in [0.05f32, 0.09, 0.14].iter().enumerate() {
+                            let g = 2.0 + 2.5 * (2 - i) as f32;
+                            p.stroke_rounded(r.expand(g), g, 3.0, Color::rgba(0.78, 0.66, 1.0, *a));
+                        }
+                        p.stroke_rounded(r.expand(0.5), 0.0, 1.8, Color::white(0.97));
+                        let (mx2, my2) = (r.cx(), r.cy());
+                        for (cx, cy) in [
+                            (r.x, r.y),
+                            (mx2, r.y),
+                            (r.right(), r.y),
+                            (r.right(), my2),
+                            (r.right(), r.bottom()),
+                            (mx2, r.bottom()),
+                            (r.x, r.bottom()),
+                            (r.x, my2),
+                        ] {
+                            p.fill_circle(cx, cy, 6.5, Color::rgba(0.0, 0.0, 0.0, 0.22));
+                            p.fill_circle(cx, cy, 5.0, Color::white(0.98));
                         }
                         // the size, under the area (or above it at the bottom of the screen)
                         let label = format!(

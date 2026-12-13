@@ -719,6 +719,30 @@ impl<'a> Painter<'a> {
         unsafe { self.dc.PopAxisAlignedClip() }
     }
 
+    /// Like `push_clip`, but with round corners (Apple's smooth ones): what is drawn until `pop_round_clip` stays
+    /// inside them. False (nothing clipped, do not pop) when it cannot be made.
+    pub fn push_round_clip(&self, r: Rect, radius: f32) -> bool {
+        let Some(g) = self.path(|b| b.smooth_rounded_rect(r, radius)) else {
+            return false;
+        };
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rf(r),
+            geometricMask: ManuallyDrop::new(Some(g)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.dc.PushLayer(&params, None::<&ID2D1Layer>) };
+        let _ = ManuallyDrop::into_inner(params.geometricMask);
+        true
+    }
+
+    pub fn pop_round_clip(&self) {
+        unsafe { self.dc.PopLayer() }
+    }
+
     pub fn fill_rect(&self, r: Rect, c: Color) {
         if c.a * self.alpha <= 0.001 {
             return;

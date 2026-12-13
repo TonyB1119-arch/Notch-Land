@@ -3085,7 +3085,18 @@ fn transcribe_clip(
         return Ok(String::new());
     }
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    crate::sys::stt::transcribe(vcfg, key, &bytes, &cancel).map(|t| t.text)
+    // (several Groq keys come joined by commas: each is tried in turn, as a used-up or wrong one fails)
+    let mut last = String::from("no Groq key");
+    for (i, k) in key.split(',').map(str::trim).filter(|k| !k.is_empty()).enumerate() {
+        match crate::sys::stt::transcribe(vcfg, k, &bytes, &cancel) {
+            Ok(t) => return Ok(t.text),
+            Err(e) => {
+                crate::log!("siri voice: Groq key {} could not write the words down ({e})", i + 1);
+                last = e;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Questions the assistant answers on the spot (no need to ask Gemini).
@@ -3378,6 +3389,12 @@ struct KItem {
 /// How loud the microphone is right now, as the recorder writes it: 0 silence, 1 soft talking (about 40 dB in the
 /// room), 1.6 normal talking (50 - 60 dB), up to 2.2 for a loud voice; None when it does not say.
 fn mic_level(v: &Voice) -> Option<f32> {
+    // the app's own recorder: 0 - 1 for -50 to -12 dBFS (how loud the sound is, not its peaks)
+    let raw = v.lvl.load(std::sync::atomic::Ordering::Relaxed);
+    if raw != u32::MAX {
+        let db = f32::from_bits(raw) * 38.0 - 50.0;
+        return Some(((db + 52.0) / 15.0).clamp(0.0, 2.2));
+    }
     let s = std::fs::read_to_string(v.stop.with_extension("lvl")).ok()?;
     let n: f32 = s.trim().parse().ok()?;
     let l = if v.gemini {
@@ -3400,7 +3417,13 @@ struct Voice {
     busy: bool,
     stop: PathBuf,
     wav: PathBuf,
-    child: std::process::Child,
+    /// The PowerShell recognizer (only without a key: with one the app records by itself).
+    child: Option<std::process::Child>,
+    /// The app's own recorder: set to finish the clip, set when it is closed (nothing is sent then), and how loud
+    /// it last heard (0 - 1 as f32 bits; u32::MAX when not known).
+    halt: Arc<std::sync::atomic::AtomicBool>,
+    quit: Arc<std::sync::atomic::AtomicBool>,
+    lvl: Arc<std::sync::atomic::AtomicU32>,
     lines: Arc<Mutex<Vec<String>>>,
     ready: bool,
     /// What was typed before it started listening.
@@ -3409,8 +3432,12 @@ struct Voice {
 
 impl Drop for Voice {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.quit.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.halt.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         let _ = std::fs::remove_file(self.stop.with_extension("lvl"));
         if self.gemini {
             let _ = std::fs::remove_file(&self.stop);
@@ -4173,6 +4200,83 @@ fn glass_lip(p: &mut Painter, r: Rect, rad: f32, k: f32) {
     p.pop_clip();
 }
 
+/// What Siri is doing while it waits (the macOS 27 videos): the ring of dots, and grey words beside it that change
+/// as it goes on: "Searching", then "Looking into it", "Going over results", and round again. A new phrase comes in
+/// a word at a time out of a blur while the old one melts upward, and a soft light runs over the words. The dots sit
+/// at (`x` + `ring`, `cy`); `ts` is seconds since the question went out; `st` the words' look (grey).
+pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, spin: f32, st: &TextStyle) {
+    const WORDS: [&str; 3] = ["Searching", "Looking into it", "Going over results"];
+    let ease = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
+    };
+    let base = p.alpha;
+    dots_in(p, x + ring, cy, ring, spin, 1.0, (ts / 0.55).min(1.0));
+    // which phrase (the first stays 1.8 s, then each 2.4 s), the one before it, and how far the change has gone
+    let i = if ts < 1.8 { 0 } else { 1 + ((ts - 1.8) / 2.4) as usize };
+    let since = if i == 0 { ts } else { ts - 1.8 - (i - 1) as f32 * 2.4 };
+    let (now, old) = (WORDS[i % 3], WORDS[(i + 2) % 3]);
+    let ch = if i == 0 { 1.0 } else { (since / 0.9).min(1.0) };
+    let lx = x + ring * 2.0 + 12.0;
+    let h = st.size * 1.7;
+    let y = cy - h * 0.5;
+    if i > 0 && ch < 1.0 {
+        // the old words melt into a blur and drift up
+        let fade = (1.0 - ch * 2.2).max(0.0);
+        if fade > 0.001 {
+            let (ow, _) = p.measure(old, st);
+            p.alpha = base * fade;
+            p.text_blurred(old, Rect::new(lx, y - 4.0 * ch, ow + 12.0, h), st, 5.0 * ch);
+        }
+    }
+    let mut pre = String::new();
+    for (j, wd) in now.split(' ').enumerate() {
+        if j > 0 {
+            pre.push(' ');
+        }
+        pre.push_str(wd);
+        let r = if i > 0 { (ch - 0.25 - 0.12 * j as f32) / 0.35 } else { (ts - 0.40 - 0.14 * j as f32) / 0.32 };
+        let r = ease(r);
+        if r <= 0.001 {
+            continue;
+        }
+        let (end, _) = p.measure(&pre, st);
+        let (ww, _) = p.measure(wd, st);
+        // (the soft light running over the words, left to right)
+        let shine = 0.70 + 0.30 * (0.5 + 0.5 * (ts * 2.6 - (end - ww * 0.5) / 30.0).cos());
+        p.alpha = base * r * shine;
+        let wr = Rect::new(lx + end - ww, y + 3.0 * (1.0 - r), ww + 8.0, h);
+        let blur = 4.0 * (1.0 - r);
+        if blur > 0.3 {
+            p.text_blurred(wd, wr, st, blur);
+        } else {
+            p.text(wd, wr, st);
+        }
+    }
+    p.alpha = base;
+}
+
+/// A question's bubble (the macOS 27 videos): a rounded box with the little tail of a message at its lower right.
+/// `col` should be opaque (the tail is drawn over the box's corner).
+pub(super) fn bubble(p: &mut Painter, b: Rect, rad: f32, col: Color) {
+    p.fill_rounded(b, rad, col);
+    let (x, y) = (b.right(), b.bottom());
+    if let Some(g) = p.path(|pb| {
+        pb.move_to(x - 20.0, y - 12.0);
+        pb.line_to(x - 20.0, y);
+        pb.quad_to(x - 6.0, y + 0.5, x + 4.0, y + 3.0);
+        pb.quad_to(x - 3.0, y - 4.0, x - 2.0, y - 14.0);
+        pb.close();
+    }) {
+        p.fill_geometry(&g, col);
+    }
+}
+
+thread_local! {
+    /// When the launcher's Siri card started waiting for the answer (the clock of its thinking words).
+    static CARD_WAIT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// The thinking dots of macOS 27: seven dots in a ring that never move. A slow, wide swell of light goes round them
 /// (clockwise): as it comes, each dot slowly grows, brightens and gets a soft glow like the text caret's (blue at the
 /// top, violet in the middle, warm at the bottom), then slowly shrinks back, so the ring only looks as if it turns
@@ -4274,52 +4378,60 @@ thread_local! {
 }
 
 thread_local! {
-    /// How the orb moves: how lively it is (eased), the waves' phase, (unused), how restless it is (eased), the
+    /// How the orb moves: how lively it is (eased), the waves' phase, the last loudness heard, how restless it is (eased), the
     /// last level it was given and the last frame's time.
     static ORB_MOTION: std::cell::Cell<[f32; 6]> = const { std::cell::Cell::new([0.2, 0.0, 0.0, 0.0, 0.0, -1.0]) };
     /// The orb's picture, kept from frame to frame so it is not made again each time.
     static ORB_PX: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The listening orb (the macOS 27 video): a ball of black glass with a wave of bright white light across its
-/// middle, split into thin rainbow edges, that moves on its own while it listens. Its glass (the live picture behind
-/// it, in `glasscap`) shows what is behind it upside down, so the clear bottom half shows the room turned over.
-fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32) {
+/// The listening orb (the macOS 27 video): a ball of glass, dark over the top and clear below, with a soft ribbon of
+/// prism light across its middle. With the microphone's loudness (`heard`, 0 silence to 2.2 loud) it moves with the
+/// voice: louder rises and rolls more, softer settles to a thin line; it jumps up at once and settles a little slower.
+/// Without it (`live`: starting, writing the words down) it moves gently on its own. The live glass under it (in
+/// `glasscap`) shows what is behind it through the clear part.
+fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32, heard: Option<f32>) {
     let base = p.alpha;
     let (cx, cy) = (c.cx(), c.cy());
     let rad = c.w.min(c.h) * 0.5 - 0.5;
     if rad < 2.0 {
         return;
     }
-    let body = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
-    // it moves on its own (the voice only starts it): its liveliness rises and falls the way talking does, so the
-    // light is always on the move, wildest now and then; while the words are being written down it calms
+    // (the picture reaches past the ball, for its shadow)
+    let body = Rect::centered(cx, cy, rad * 2.0 * ORB_EXT, rad * 2.0 * ORB_EXT);
     let [lvl, ph, exc] = ORB_MOTION.with(|m| {
-        let [mut lvl, mut ph, _, mut exc, _, last] = m.get();
+        let [mut lvl, mut ph, mut prev, mut exc, _, last] = m.get();
         let dt = if last < 0.0 { 0.0 } else { (t - last).clamp(0.0, 0.1) };
-        let (target, lively) = if live >= 0.5 {
-            (
-                1.25 + 0.25 * (0.9 * t).sin() + 0.15 * (2.3 * t + 1.0).sin() + 0.10 * (3.7 * t + 2.0).sin(),
-                0.45 + 0.20 * (1.3 * t + 0.5).sin() + 0.15 * (3.1 * t).sin(),
-            )
-        } else {
-            (live, 0.0)
+        let (target, lively, rate) = match heard {
+            Some(v) => {
+                // how much the voice just changed: a lively voice makes the light restless
+                let jump = ((v - prev).abs() * 3.0).min(1.0);
+                prev = v;
+                (v.max(0.08), jump, if v > lvl { 16.0 } else { 5.5 })
+            }
+            None if live >= 0.5 => (
+                // listening, but the loudness is not known: it moves the way talking does, on its own
+                1.25 + 0.25 * (0.9 * t).sin() + 0.15 * (2.3 * t + 1.0).sin(),
+                0.45 + 0.20 * (1.3 * t + 0.5).sin(),
+                5.0,
+            ),
+            None => (live, 0.0, 5.0),
         };
-        let ease = 1.0 - (-dt * 5.0).exp();
-        lvl += (target - lvl) * ease;
-        exc += (lively - exc) * ease;
-        ph += dt * (1.5 + 2.6 * lvl.min(1.0) + 2.0 * (lvl - 1.0).clamp(0.0, 0.6) + 2.5 * exc);
+        lvl += (target - lvl) * (1.0 - (-dt * rate).exp());
+        exc += (lively - exc) * (1.0 - (-dt * 4.0).exp());
+        // the louder, the faster the light rolls
+        ph += dt * (1.1 + 1.6 * lvl.min(2.2) + 2.0 * exc);
         if ph > 2000.0 {
             // a whole number of turns for every wave, so nothing jumps
             ph -= 200.0 * std::f32::consts::PI;
         }
-        m.set([lvl, ph, 0.0, exc, live, t]);
+        m.set([lvl, ph, prev, exc, live, t]);
         [lvl, ph, exc]
     });
-    // the slit comes in once the disc has formed
+    // the light comes in once the disc has formed
     let s = ((k - 0.55) / 0.45).clamp(0.0, 1.0);
     let s = s * s * (3.0 - 2.0 * s);
-    let n = ((rad * 2.0 * p.scale.max(0.5)).ceil() as usize).clamp(8, ORB_MAX);
+    let n = ((rad * 2.0 * ORB_EXT * p.scale.max(0.5)).ceil() as usize).clamp(8, ORB_MAX);
     p.alpha = base * k;
     ORB_PX.with(|cell| {
         let mut px = cell.borrow_mut();
@@ -4328,242 +4440,215 @@ fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32) {
         orb_pixels(&mut px, n, lvl, ph, exc, s);
         p.draw_pixels(body, n, n, &px, 1.0);
     });
-    // the glass edge catches a little light along the bottom
-    {
-        const N: usize = 24;
-        for i in 0..N {
-            let (f0, f1) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
-            let fall = 1.0 - (f0 + f1 - 1.0).abs();
-            let al = 0.20 * fall * fall;
-            let (a0, a1) = ((15.0 + 150.0 * f0).to_radians(), (15.0 + 150.0 * f1).to_radians());
-            let rr_ = rad - 0.6;
-            p.line(
-                cx + rr_ * a0.cos(),
-                cy + rr_ * a0.sin(),
-                cx + rr_ * a1.cos(),
-                cy + rr_ * a1.sin(),
-                1.1,
-                Color::white(al),
-            );
-        }
-    }
-    // the bright rim of light over the top of the ball (strongest at the top, fading down the sides)
-    {
-        const N: usize = 28;
-        for i in 0..N {
-            let (f0, f1) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
-            let fall = 1.0 - (f0 + f1 - 1.0).abs();
-            let al = 0.42 * fall.powf(1.6);
-            let (a0, a1) = ((200.0 + 140.0 * f0).to_radians(), (200.0 + 140.0 * f1).to_radians());
-            let rr_ = rad - 0.7;
-            p.line(
-                cx + rr_ * a0.cos(),
-                cy + rr_ * a0.sin(),
-                cx + rr_ * a1.cos(),
-                cy + rr_ * a1.sin(),
-                1.2,
-                Color::white(al),
-            );
-        }
-    }
     p.alpha = base;
 }
 
 /// The orb's picture is at most this many pixels across (it is soft, so the graphics card can stretch it).
-const ORB_MAX: usize = 144;
+const ORB_MAX: usize = 176;
+/// The picture reaches this far past the ball (1 = its edge), for the soft shadow under it.
+const ORB_EXT: f32 = 1.24;
 
-/// Paints the orb into `px` (premultiplied BGRA, `n` x `n`), as in the macOS 27 video: black glass over the top
-/// with a blue sheen just above the light, clear glass below (Windows' live picture shows through), and across the
-/// middle a soft sheet of white light seen through a prism. Its six colours each sit a little higher or lower and
-/// blend smoothly into one another: the top edge fades blue into cyan, the bottom yellow into red and a little pink,
-/// and where the sheet is thin it all spreads into one soft rainbow. The glass rim bends that light too, so the
-/// colours inside glow along the edge, each colour bent a little differently. `level` is how loud (0 silence,
-/// 1 soft talking, 1.6 normal talking, up to 2.2 for a loud voice: past 1 it only gets wilder), `ph` the waves'
-/// phase, `exc` how lively the voice is and `s` how far the light has come in.
+/// Paints the orb into `px` (premultiplied BGRA, `n` x `n`, the ball in the middle `1 / ORB_EXT` of it), measured
+/// from the macOS 27 video. The ball is glass: dark and glossy over the top (a little of what is behind still shows,
+/// its round edge catches the light), milky and clear below (lighter than what is behind it, a bright ring of bent
+/// light inside its lower edge, then a darker edge and a fine bright rim). Across its middle runs a soft ribbon of
+/// white light seen through a prism; the ribbon twists as it moves, so its colours swap sides (orange over blue,
+/// then blue over orange) and meet in white where it turns. Its glow rises into the dark glass above it (warm when
+/// quiet, cooler when talking) and shines down into the clear part. Louder, the ribbon rises into an arch, grows,
+/// rolls, a second ribbon crosses it, and at the loudest the light floods up over the top of the ball.
+/// `level`: 0 silence, 1 soft talking, 1.6 normal talking, up to 2.2 loud; `ph` the waves' phase; `exc` how lively
+/// the voice is; `s` how far the light has come in.
 fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
     use std::f32::consts::PI;
-    const RIM: [f32; 3] = [1.0, 0.93, 0.70];
-    const WAVES: usize = 6;
-    // the light's colours, top to bottom (blue, cyan, green, yellow, red, pink): each a share of white, so where
-    // they all overlap they add up to white
-    const SPEC: [[f32; 3]; WAVES] = [
-        [0.0, 0.1045, 0.3636],
-        [0.0, 0.2687, 0.3636],
+    const BANDS: usize = 6;
+    // the light's colours (blue, cyan, green, yellow, red, pink): each a share of white, so all together are white
+    const SPEC: [[f32; 3]; BANDS] = [
+        [0.0, 0.1045, 0.4545],
+        [0.0, 0.2687, 0.4545],
         [0.0877, 0.2985, 0.0909],
         [0.3509, 0.2687, 0.0],
         [0.3509, 0.0597, 0.0],
-        [0.2105, 0.0, 0.1818],
+        [0.2105, 0.0, 0.0],
     ];
-    // a colour on its own shows this bright (white, where they meet, is clipped)
-    const BOOST: f32 = 2.1;
     let n = n.min(ORB_MAX);
-    if px.len() < n * n {
+    if px.len() < n * n || n < 4 {
         return;
     }
     let ss = |a: f32, b: f32, x: f32| {
         let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    // a soft-edged band from `t` down to `b`
-    let band = |v: f32, t: f32, b: f32, e: f32| ss(t - e, t + e, v) * (1.0 - ss(b - e, b + e, v));
-    let un = |i: usize| (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-    let v0 = 0.06;
-    // up to 1 the light grows; past it (a loud voice) it only gets wilder
-    let lvl = level.clamp(0.0, 1.0);
-    let over = ((level - 1.0) / 0.6).clamp(0.0, 1.0);
-    // and past 1.6 (a really loud voice) wilder still: bigger, faster, more colour, the black left in small pockets
-    let hyper = ((level - 1.6) / 0.5).clamp(0.0, 1.0);
-    let l3 = lvl * lvl * lvl;
-    let f = 0.8 + 0.10 * lvl + 0.25 * exc + 0.2 * over;
-    let amp = 0.02 + 0.30 * lvl + 0.04 * l3 + 0.06 * over + 0.08 * hyper;
-    // loud, the light reaches right out to the rim (the black is left in pockets)
-    let ext = 0.40 + 0.62 * (lvl * 2.0).min(1.0) + 0.35 * l3;
-    let flat = 0.7 - 0.45 * l3;
-    let (up, down) = (0.06 + 0.12 * lvl + 0.03 * over, 0.014 + 0.07 * lvl + 0.03 * over);
-    // the light does not just slide along: it rises and falls, tips from side to side and swells and thins, with
-    // waves running both ways at once (more of all of it the louder and livelier the voice)
-    let bob = (0.10 * lvl + 0.06 * over + 0.06 * hyper) * (0.7 * ph).sin() + 0.04 * exc * (1.9 * ph + 0.3).sin();
-    let tilt = (0.16 * lvl + 0.10 * exc + 0.10 * hyper) * (0.53 * ph + 1.0).sin();
-    let breathe = 0.72 + 0.28 * (0.9 * ph + 0.5).sin();
-    let wild = 0.2 + 0.5 * exc + 0.3 * over + 0.3 * hyper;
-    // how far apart the colours sit; the edges are softer than the colours are apart, so they blend (no stripes)
-    let dl0 = 0.025 + 0.09 * lvl + 0.03 * over + 0.03 * hyper;
-    let dl = dl0 * (0.8 + 0.2 * (0.45 * ph).cos());
-    let e = 0.03 + 0.5 * dl;
-    let k2 = 0.8 * over * s;
-    let bloom_e = 0.12 + 0.12 * lvl;
-    let (glow_x, glow_y) = (1.0 / (0.55 + 0.5 * lvl), 1.0 / (0.28 + 0.5 * lvl));
-    let glow_a = (0.18 - 0.10 * lvl) * s;
-    let sheen_a = (0.06 + 0.55 * lvl) * s;
-    // clear glass over something bright gets a 35% dark layer (Apple's), so the light still reads
-    let dim_a = crate::glasscap::behind_luma().map_or(0.0, |l| ss(0.55, 0.8, l)) * 0.35 * s;
-    let milk_a = (0.03 + 0.05 * lvl * lvl) * s;
-    let ring_a = (0.05 + 0.25 * lvl * lvl + 0.20 * hyper) * s;
-    let rim_a = (0.35 + 0.30 * lvl + 0.20 * hyper) * s;
-    let mut offs = [0f32; WAVES];
-    for (i, o) in offs.iter_mut().enumerate() {
-        *o = dl * (i as f32 / (WAVES as f32 - 1.0) * 2.0 - 1.0);
-    }
-    // per column: the sheet's top and bottom, how strong its light is there, and (loud) a second sheet lower down
-    let mut cols = [[0f32; 5]; ORB_MAX];
+    // 0 silence, 1 normal talking, up to 1.375 loud
+    let lv = (level / 1.6).clamp(0.0, 1.375);
+    let q = lv.min(1.0);
+    let over = ((lv - 1.0) / 0.375).clamp(0.0, 1.0);
+    let exc = exc.clamp(0.0, 1.0);
+    // where the dark glass ends (a touch under the middle), and the ribbon's size and motion
+    let hz = 0.02;
+    let ext = 0.52 + 0.14 * q + 0.30 * over;
+    let rise = 0.06 + 0.26 * q + 0.30 * over;
+    let thick = 0.040 + 0.025 * q + 0.10 * over;
+    let dl = 0.075 + 0.035 * q + 0.12 * over;
+    let wav = 0.30 + 0.25 * q + 0.30 * exc * q + 0.10 * over;
+    let second = ss(0.70, 1.15, lv) * (0.40 - 0.25 * over);
+    let un = |i: usize| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0) * ORB_EXT;
+    // per column: each ribbon's middle, half thickness, twist (how far its colours sit apart, with their side) and
+    // strength
+    let mut cols = [[0f32; 8]; ORB_MAX];
     for (x, cl) in cols.iter_mut().enumerate().take(n) {
         let u = un(x);
-        let env = (1.0 - u * u).max(0.0).powf(flat);
-        let q = u / ext;
-        let lens = (1.0 - q * q).max(0.0).powf(0.8 - 0.4 * l3);
-        let ang = f * PI * u;
-        // one wave running right, one running left, one standing still and pulsing, and (lively) a quick ripple
-        let wave = |k: f32| {
-            0.50 * (ang + 0.8 * ph + k).sin()
-                + 0.34 * (1.3 * ang - 1.1 * ph + 1.0 + 0.7 * k).sin()
-                + 0.30 * (0.9 * ang + 0.4 + k).sin() * (1.3 * ph + 0.6 * k).sin()
-                + 0.22 * wild * (2.1 * ang - 1.7 * ph + 2.0 * k).sin()
-        };
-        let a = amp * breathe * env;
-        let wt = a * wave(0.0);
-        let wb = a * wave(0.7 + 0.8 * exc + 0.8 * over);
-        // loud, the light also rises (the black is pushed up into pockets)
-        let mid = v0 - 0.16 * l3 - 0.08 * hyper + bob + tilt * u;
-        let t = mid + wt - up * lens;
-        let b = (mid + wb * 0.85 + down * lens).max(t + 0.004);
-        let g = (1.0 - ss(ext * 0.5, ext, u.abs())) * s;
-        let (t2, b2) = if k2 > 0.0 {
-            let t2 = mid + 0.34 + a * wave(2.2) - 0.04 * lens - 0.6 * bob;
-            (t2, t2 + 0.10 + 0.14 * lens)
-        } else {
-            (9.0, 9.0)
-        };
-        *cl = [t, b, g, t2, b2];
+        let a = u / ext;
+        let env = (1.0 - a * a).max(0.0);
+        if env <= 0.0 {
+            continue;
+        }
+        let ang = PI * u;
+        // the main ribbon: an arch that rolls and tips
+        let w1 = 0.55
+            + wav
+                * (0.45 * (1.15 * ang + 0.9 * ph).sin()
+                    + 0.25 * (1.0 - 0.6 * over) * (2.0 * ang - 1.3 * ph + 1.0).sin())
+            + 0.15 * (0.7 * ph + 0.4 * u).sin();
+        let c1 = hz - rise * env.powf(1.2) * w1;
+        let th1 = thick * env.powf(0.8) * (0.85 + 0.15 * (1.7 * ang - 0.8 * ph).sin());
+        // it twists: its colours swap sides along it and as it moves
+        let tw1 = (1.1 * ang + 0.55 * ph + 0.6).cos();
+        // the second ribbon (louder), the other way round
+        let w2 = 0.35 + wav * (0.55 * (1.4 * ang - 1.1 * ph + 2.0).sin() + 0.3 * (2.4 * ang + 0.7 * ph).sin());
+        let c2 = hz - rise * 0.9 * env.powf(1.2) * w2;
+        let th2 = thick * 0.8 * env.powf(0.8);
+        let tw2 = (1.3 * ang - 0.6 * ph + 2.2).cos();
+        let g = env.powf(0.7) * s;
+        *cl = [c1, th1, tw1 * dl, g, c2, th2, tw2 * dl, g * second];
     }
-    // how far past a sheet's top and bottom its colours can reach
-    let reach = dl.abs() + e;
-    // the light at a point (column `x`, height `v`)
+    // (the dark glass ends at the horizon, or lower where the ribbon dips under it)
+    // the ribbons' light at a point (column `x`, height `v`): soft bands of colour round the middle
     let light = |x: usize, v: f32| -> [f32; 3] {
-        let [t, b, g, t2, b2] = cols[x];
-        if g <= 0.001 {
-            return [0.0; 3];
-        }
-        // (only where some light can reach: everything outside these spans is 0 anyway)
-        let near1 = v > t - reach && v < b + reach;
-        let near2 = k2 > 0.0 && v > t2 - reach && v < b2 + reach;
+        let cw = cols[x.min(n - 1)];
         let mut l = [0f32; 3];
-        if v > t + 0.02 - bloom_e && v < b + 0.14 + bloom_e {
-            let bloom = 0.15 * band(v, t + 0.02, b + 0.14, bloom_e);
-            l = [bloom, bloom, bloom];
-        }
-        if near1 || near2 {
-            for (o, c) in offs.iter().zip(SPEC) {
-                let mut k = if near1 { band(v, t + o, b + o, e) * BOOST } else { 0.0 };
-                if near2 {
-                    k += k2 * BOOST * band(v, t2 + o, b2 + o, e);
-                }
-                l[0] += c[0] * k;
-                l[1] += c[1] * k;
-                l[2] += c[2] * k;
+        for r in 0..2 {
+            let (c, th, off, g) = (cw[r * 4], cw[r * 4 + 1], cw[r * 4 + 2], cw[r * 4 + 3]);
+            if g <= 0.001 || (v - c).abs() > th * 2.6 + off.abs() + 0.20 {
+                continue;
+            }
+            // a soft white bloom round it
+            let zb = (v - c) / (th + 0.07);
+            let bl = (0.22 - 0.10 * over) * g * (-zb * zb).exp();
+            l[0] += bl;
+            l[1] += bl;
+            l[2] += bl;
+            for (i, col) in SPEC.iter().enumerate() {
+                let f = i as f32 / (BANDS as f32 - 1.0) * 2.0 - 1.0;
+                let z = (v - c - off * f) / (th + 0.02);
+                let k = (-z * z * 1.25).exp() * (1.85 - 0.85 * over) * g;
+                l[0] += col[0] * k;
+                l[1] += col[1] * k;
+                l[2] += col[2] * k;
             }
         }
-        [l[0] * g, l[1] * g, l[2] * g]
+        l
     };
-    let col_of = |u: f32| (((u + 1.0) * 0.5 * n as f32) as usize).min(n - 1);
-    let edge_px = n as f32 * 0.5;
+    let col_of = |u: f32| (((u / ORB_EXT + 1.0) * 0.5 * n as f32) as usize).min(n - 1);
+    let edge_px = n as f32 * 0.5 / ORB_EXT;
+    // the glow round the light: up into the dark glass (warm quiet, cool talking) and down into the clear part
+    let glow_up = (0.30 + 0.22 * q - 0.12 * over) * s;
+    let glow_dn = (0.07 + 0.03 * q) * s;
+    let cool = q;
+    // loudest: the light floods over the top of the ball
+    let flood = over * s;
+    let rim_bend = (0.35 + 0.35 * q + 0.3 * over) * s;
     for y in 0..n {
         let v = un(y);
-        // the slit lights the glass under it (quiet, only under the horizon)
-        let under = 1.0 - ss(v0 - 0.02, v0 - 0.10, v) * (1.0 - lvl);
-        let hv = (v - v0 - 0.10) * glow_y;
         let line = &mut px[y * n..(y + 1) * n];
         for (x, out) in line.iter_mut().enumerate() {
             let u = un(x);
             let d = (u * u + v * v).sqrt();
             let cover = ((1.0 - d) * edge_px + 0.5).clamp(0.0, 1.0);
+            // the soft shadow round the ball (a little lower than it), where the ball does not cover
+            let sd = (u * u + (v - 0.08) * (v - 0.08)).sqrt();
+            let shadow = 0.26 * (1.0 - ss(0.90, 1.24, sd)) * (1.0 - cover);
             if cover <= 0.0 {
-                *out = 0;
+                *out = ((shadow.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 24;
                 continue;
             }
-            let [t, b, ..] = cols[x];
+            let [c1, th1, ..] = cols[x];
+            let bound = hz.max(c1 + th1 * 0.8);
+            let above = 1.0 - ss(bound - 0.07, bound + 0.07, v);
+            // -- the glass ----------------------------------------------------------------------------------
+            // over the top: dark, a little bluish when talking, its round edge brighter (most at the left)
+            let fres = ss(0.78, 1.0, d) * (0.06 + 0.08 * ss(0.3, -0.8, u));
+            let dark = [0.045 + fres, 0.048 + fres * 1.04 + 0.015 * cool, 0.054 + fres * 1.1 + 0.035 * cool];
+            let a_dark = 0.88 + 0.06 * (1.0 - ss(0.5, 0.95, d));
+            // below: clear glass, darkest just under the dark part and toward its sides, milky and lighter lower
+            // down; a soft bright crescent of bent light inside the lower edge (most at the bottom right)
+            let vb = (v - bound).max(0.0);
+            let under = (1.0 - ss(0.0, 0.45, vb)) * (0.35 + 0.65 * ss(0.10, 0.80, u.abs()));
+            let crescent = (-((d - 0.86) / 0.09).powi(2)).exp() * ss(0.25, 0.85, v) * (0.25 + 0.75 * ss(-0.2, 0.8, u));
+            let edge_dark = ss(0.80, 0.98, d) * ss(0.1, 0.8, v);
+            let a_low = 0.25 + 0.55 * under + 0.40 * edge_dark;
+            let milk = (0.085 * (1.0 - under) + 0.012 * under) * (1.0 - 0.7 * edge_dark) + 0.11 * crescent;
+            let low = [milk, milk, milk * 1.02];
+            let mut a = a_dark * above + a_low * (1.0 - above);
+            let mut rgb = [
+                dark[0] * above + low[0] * (1.0 - above),
+                dark[1] * above + low[1] * (1.0 - above),
+                dark[2] * above + low[2] * (1.0 - above),
+            ];
+            // -- the light ------------------------------------------------------------------------------------
             let mut l = light(x, v);
-            // the rim bends the light from further in out to the edge, blue bent the most: the colours inside
-            // glow round the edge with a rainbow fringe
-            let rim = ss(0.76, 1.0, d);
-            if rim > 0.01 && rim_a > 0.01 {
+            // the round edge bends the light from further in out to it, each colour a little differently
+            let rim = ss(0.78, 1.0, d);
+            if rim > 0.01 && rim_bend > 0.01 {
                 for (c, lc) in l.iter_mut().enumerate() {
-                    let k = 1.0 - rim * (0.26 + 0.09 * c as f32);
-                    *lc += light(col_of(u * k), v * k)[c] * rim * rim_a;
+                    let k = 1.0 - rim * (0.18 + 0.07 * c as f32);
+                    *lc += light(col_of(u * k), v * k)[c] * rim * rim_bend;
                 }
             }
-            let hu = u * glow_x;
-            let hz = glow_a / (1.0 + (hu * hu + hv * hv) * 3.0) * under;
-            let lt = [(l[0] + hz).min(1.0), (l[1] + hz).min(1.0), (l[2] + hz).min(1.0)];
-            let m = lt[0].max(lt[1]).max(lt[2]);
-            // the glass: black above the light (bluish just over it, greyer at the rim), clearing below it
-            let dark = ss(t + 0.02, t - 0.08, v);
-            let below = 0.40 * (1.0 - ss(b, b + 0.6, v)) * (1.0 - dark);
-            let mut a = (dark * 0.97 + below + dim_a * (1.0 - dark)).min(1.0);
-            let edge = ss(0.80, 1.0, d) * 0.20 * dark;
-            let sheen = sheen_a * (-(t - v).max(0.0) / 0.20).exp() * dark;
-            let mut rgb = [
-                (0.01 + edge * 0.8 + 0.08 * sheen) * a,
-                (0.012 + edge * 0.85 + 0.35 * sheen) * a,
-                (0.025 + edge + sheen) * a,
-            ];
-            // loud, the glass under the light turns milky
-            let milk = milk_a * (1.0 - dark);
-            for ch in rgb.iter_mut() {
-                *ch = *ch * (1.0 - milk) + milk;
+            // a faint line of light along the edge of the dark glass, only near the rim
+            let hl = (1.0 - ss(0.0, 0.03, (v - bound).abs())) * 0.07 * ss(0.70, 0.98, d) * s;
+            for lc in l.iter_mut() {
+                *lc += hl;
             }
-            a = a * (1.0 - milk) + milk;
-            for (ch, li) in rgb.iter_mut().zip(lt) {
-                *ch = *ch * (1.0 - m) + li;
+            // its glow: a wide soft cloud over it (in the dark glass) and a softer one under it (in the clear)
+            let gx = u / (0.42 + 0.25 * q);
+            let up = (c1 - v).max(0.0) / (0.30 + 0.12 * q);
+            let dn = (v - c1).max(0.0) / (0.42 + 0.10 * q);
+            let gu = glow_up * (-(gx * gx) - up * up).exp() * (0.3 + 0.7 * above) * (1.0 - ss(c1, c1 + 0.22, v));
+            let gd = glow_dn * (-(gx * gx * 0.7) - dn * dn).exp() * (1.0 - above);
+            let tint_up = [1.0 - 0.45 * cool, 0.86 - 0.02 * cool, 0.84 + 0.16 * cool];
+            for c in 0..3 {
+                l[c] += gu * tint_up[c] + gd * [1.0, 0.98, 0.96][c];
+            }
+            // loudest: a bright cloud of light over the top of the ball, and the whole edge lit
+            if flood > 0.001 {
+                let fz = ((u + 0.15 * (0.6 * ph).sin()) / 0.80).powi(2) + ((v + 0.62) / 0.30).powi(2);
+                let f = flood * (0.50 * (-fz).exp() + 0.20 * ss(0.85, 1.0, d));
+                for lc in l.iter_mut() {
+                    *lc += f;
+                }
+            }
+            // (seen through the glass the colours are a little paler)
+            let avg = (l[0] + l[1] + l[2]) / 3.0;
+            for lc in l.iter_mut() {
+                *lc = *lc * 0.75 + avg * 0.25;
+            }
+            let m = l[0].max(l[1]).max(l[2]).min(1.0);
+            for c in 0..3 {
+                rgb[c] = rgb[c] * (1.0 - m) + l[c].min(1.0);
             }
             a = a * (1.0 - m) + m;
-            // and its rim glows warm
-            let ring = ss(0.88, 1.0, d) * ring_a;
-            for (ch, rc) in rgb.iter_mut().zip(RIM) {
-                *ch = *ch * (1.0 - ring) + ring * rc;
+            // -- the fine bright rim round the glass (strongest along the bottom and the top left) --------------
+            let ang = v.atan2(u);
+            let edge = ss(0.945, 0.99, d) * (0.05 + 0.40 * ss(0.0, 1.0, ang.sin()) + 0.25 * ss(0.2, -0.9, u + v));
+            for c in rgb.iter_mut() {
+                *c = *c * (1.0 - edge) + edge;
             }
-            a = a * (1.0 - ring) + ring;
-            let to8 = |v: f32| (v.clamp(0.0, 1.0) * cover * 255.0 + 0.5) as u32;
-            *out = (to8(a) << 24) | (to8(rgb[0]) << 16) | (to8(rgb[1]) << 8) | to8(rgb[2]);
+            a = a * (1.0 - edge) + edge;
+            let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            *out = (to8(a * cover + shadow) << 24)
+                | (to8(rgb[0] * cover) << 16)
+                | (to8(rgb[1] * cover) << 8)
+                | to8(rgb[2] * cover);
         }
     }
 }
@@ -6389,12 +6474,160 @@ impl Launcher {
         self.sp.voice.is_some()
     }
 
+    /// Voice typing with a Groq or Gemini key: the app records the microphone itself (no PowerShell), shows how loud
+    /// it is (the orb moves with it), stops by itself once you have spoken and gone quiet (or at the second tap, or
+    /// after a minute), then the service writes the words down. Each step goes in notch.log as "siri voice: ...".
+    fn voice_native(
+        &mut self,
+        gem: (bool, GeminiCfg, crate::config::VoiceCfg, String, PathBuf),
+        wav: PathBuf,
+        stop: PathBuf,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let halt = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let lvl = Arc::new(AtomicU32::new(u32::MAX));
+        let (shared, h2, q2, l2) = (lines.clone(), halt.clone(), quit.clone(), lvl.clone());
+        let hw = SendHwnd::new(self.hwnd);
+        crate::log!("siri voice: listening (the words go to {})", if gem.0 { "Groq" } else { "Gemini" });
+        let spawned = std::thread::Builder::new().name("launcher-voice".into()).spawn(move || {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+            let push = |line: String| {
+                if let Ok(mut v) = shared.lock() {
+                    v.push(line);
+                }
+                unsafe {
+                    let _ = PostMessageW(Some(hw.hwnd()), WM_VOICE, WPARAM(0), LPARAM(0));
+                }
+            };
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            push("READY".into());
+            let t0 = Instant::now();
+            // it stops by itself once you have spoken and then been quiet for a moment, or if nothing is said at all;
+            // the room's own noise is the quietest it has been (rising slowly), so a noisy room still works
+            let (mut floor, mut peak, mut spoke, mut quiet_at) = (1.0f32, 0.0f32, false, None::<f32>);
+            let rec = crate::sys::audio::capture(&h2, 60, |l| {
+                l2.store(l.to_bits(), Relaxed);
+                let now = t0.elapsed().as_secs_f32();
+                floor = if l < floor { l } else { floor + (l - floor) * 0.004 };
+                peak = peak.max(l);
+                // (the first moment is not counted: the mic can hear the listening sound)
+                if now > 0.7 && l > floor + 0.22 && l > 0.2 {
+                    spoke = true;
+                    quiet_at = None;
+                } else if spoke && l < floor + 0.10 {
+                    let at = *quiet_at.get_or_insert(now);
+                    if now - at > 1.5 {
+                        h2.store(true, Relaxed);
+                    }
+                } else {
+                    quiet_at = None;
+                }
+                if !spoke && now > 8.0 {
+                    h2.store(true, Relaxed);
+                }
+            });
+            unsafe { CoUninitialize() };
+            l2.store(0f32.to_bits(), Relaxed);
+            let samples = match rec {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::log!("siri voice: the microphone could not record ({e})");
+                    push(if e == crate::sys::audio::MUTED {
+                        "E:muted".to_string()
+                    } else if e.contains("No microphone") {
+                        "E:mic".to_string()
+                    } else if e.contains("0x80070005") {
+                        "E:denied".to_string()
+                    } else {
+                        format!("E:audio {e}")
+                    });
+                    push("END".into());
+                    return;
+                }
+            };
+            let secs = samples.len() as f32 / crate::sys::audio::SAMPLE_RATE as f32;
+            let db = 20.0 * crate::sys::audio::rms(&samples).max(1e-6).log10();
+            crate::log!("siri voice: recorded {secs:.1} s ({db:.0} dBFS, loudest {peak:.2}, speech heard: {spoke})");
+            if q2.load(Relaxed) {
+                // (closed meanwhile: nothing is sent)
+                push("END".into());
+                return;
+            }
+            push("SAVED".into());
+            if secs < 0.5 || (!spoke && peak < 0.15) {
+                push("E:none".into());
+                push("END".into());
+                return;
+            }
+            let (groq, cfg, vcfg, key, wav) = &gem;
+            if std::fs::write(wav, crate::sys::audio::wav(&samples)).is_err() {
+                crate::log!("siri voice: could not save the clip");
+                push("E:audio save".into());
+                push("END".into());
+                return;
+            }
+            let t1 = Instant::now();
+            let words = transcribe_clip(*groq, cfg, vcfg, key, wav);
+            let _ = std::fs::remove_file(wav);
+            if q2.load(Relaxed) {
+                push("END".into());
+                return;
+            }
+            push(match words {
+                Ok(t) if !t.trim().is_empty() => {
+                    crate::log!(
+                        "siri voice: the words came back in {:.1} s ({} letters)",
+                        t1.elapsed().as_secs_f32(),
+                        t.chars().count()
+                    );
+                    format!("R:{}", t.trim().replace(['\r', '\n'], " "))
+                }
+                Ok(_) => {
+                    crate::log!("siri voice: no words in the clip");
+                    "E:none".to_string()
+                }
+                Err(e) => {
+                    crate::log!("siri voice: could not write the words down ({e})");
+                    format!("E:net {e}")
+                }
+            });
+            push("END".into());
+        });
+        if spawned.is_err() {
+            self.sp.note = "Can't start voice typing".into();
+            return;
+        }
+        let mut base = self.query.clone();
+        if !base.is_empty() && !base.ends_with(' ') {
+            base.push(' ');
+        }
+        self.sp.voice = Some(Voice {
+            gemini: true,
+            busy: false,
+            stop,
+            wav,
+            child: None,
+            halt,
+            quit,
+            lvl,
+            lines,
+            ready: false,
+            base,
+        });
+        siri_sound(SiriSound::Listen);
+    }
+
     /// The mic: start or stop listening.
     fn sp_voice_toggle(&mut self) {
         if let Some(v) = self.sp.voice.as_mut() {
             if v.gemini && v.ready && !v.busy {
                 // the second tap: the clip is finished and goes to Gemini
                 let _ = std::fs::write(&v.stop, b"1");
+                v.halt.store(true, std::sync::atomic::Ordering::Relaxed);
                 v.busy = true;
                 self.sp.note.clear();
                 self.kick();
@@ -6415,8 +6648,15 @@ impl Launcher {
             ai_providers(&self.cfg.gemini).into_iter().find(|p| !p.1.starts_with("cf:") && !p.1.starts_with("or:"));
         let tmp = std::env::temp_dir();
         let (wav, stop) = (tmp.join("dn_rec.wav"), tmp.join("dn_rec.stop"));
-        let gem =
+        let mut gem =
             first.map(|(groq, k)| (groq, self.cfg.gemini.clone(), crate::config::VoiceCfg::default(), k, wav.clone()));
+        // with a key the app records by itself (the PowerShell recorder did nothing on some PCs)
+        if let Some(g) = gem.take() {
+            let _ = std::fs::remove_file(&wav);
+            let _ = std::fs::remove_file(&stop);
+            self.voice_native(g, wav, stop);
+            return;
+        }
         let script = tmp.join(if gem.is_some() { "dn_rec.ps1" } else { "dn_voice.ps1" });
         let _ = std::fs::remove_file(&wav);
         let _ = std::fs::remove_file(&stop);
@@ -6477,7 +6717,19 @@ impl Launcher {
         if !base.is_empty() && !base.ends_with(' ') {
             base.push(' ');
         }
-        self.sp.voice = Some(Voice { gemini: use_gemini, busy: false, stop, wav, child, lines, ready: false, base });
+        self.sp.voice = Some(Voice {
+            gemini: use_gemini,
+            busy: false,
+            stop,
+            wav,
+            child: Some(child),
+            halt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lvl: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            lines,
+            ready: false,
+            base,
+        });
         siri_sound(SiriSound::Listen);
     }
 
@@ -6500,7 +6752,11 @@ impl Launcher {
                 gone = true;
             } else if let Some(t) = l.strip_prefix("E:") {
                 let tl = t.to_lowercase();
-                self.sp.note = if tl.starts_with("none") {
+                self.sp.note = if tl.starts_with("muted") {
+                    crate::sys::audio::MUTED.into()
+                } else if tl.starts_with("denied") {
+                    "Windows is blocking the microphone (Settings \u{2192} Privacy \u{2192} Microphone)".into()
+                } else if tl.starts_with("none") {
                     "Didn't catch that".into()
                 } else if tl.starts_with("net") {
                     "Couldn't reach the speech service".into()
@@ -7410,12 +7666,13 @@ impl Launcher {
                     if self.sp.a_siri >= 0.995 && self.sp.a_work < 0.005 && grab_pull.abs() < 0.5 && !grab_moving =>
                 {
                     let c = shape;
-                    lens.push((Rect::centered(c.x + 28.0, c.y + 28.0, 26.0, 26.0), 13.0, true));
-                    lens.push((Rect::centered(c.right() - 28.0, c.y + 28.0, 26.0, 26.0), 13.0, true));
-                    let iy = c.bottom() - 48.0;
+                    lens.push((Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0), 17.0, true));
+                    lens.push((Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0), 17.0, true));
+                    let iy = c.bottom() - 46.0;
                     if !mini() {
-                        lens.push((Rect::centered(c.x + 40.0, iy, 28.0, 28.0), 14.0, true));
+                        lens.push((Rect::centered(c.x + 32.0, iy, 36.0, 36.0), 18.0, true));
                     }
+                    lens.push((Rect::centered(c.right() - 32.0, iy, 36.0, 36.0), 18.0, true));
                 }
                 _ => {}
             }
@@ -7530,6 +7787,10 @@ impl Launcher {
         let ghost = self.sp_ghost();
         let pulse = 0.5 + 0.5 * (self.sp.born.elapsed().as_secs_f32() * std::f32::consts::TAU / 1.1).cos();
         let waiting = self.ai.state == AiState::Waiting;
+        if !waiting {
+            // (the thinking words start over with the next question)
+            CARD_WAIT.with(|c| c.set(None));
+        }
         let failed = self.ai.state == AiState::Failed;
         let done = self.ai.state == AiState::Done;
         let kitems: Vec<(&'static str, KG)> =
@@ -7977,14 +8238,16 @@ impl Launcher {
             // (no light line under the glass: its edge stays clean)
 
             if orb_raw > 0.02 {
+                // how loud the microphone is: the orb moves with the voice (louder more, softer less)
+                let heard = if ready && !busy { self.sp.voice.as_ref().and_then(mic_level) } else { None };
                 let live = if busy {
                     0.18
                 } else if ready {
-                    self.sp.voice.as_ref().and_then(mic_level).map(|_| 1.0).unwrap_or(1.0)
+                    1.0
                 } else {
                     0.4
                 };
-                orb(&mut p, shape, orb_raw * orb_raw, now_t, live);
+                orb(&mut p, shape, orb_raw * orb_raw, now_t, live, heard);
                 // the white rims of the launcher's glass round the orb too (light at the top left and bottom right)
                 p.alpha = base * orb_raw;
                 lit_rim(&mut p, shape, shape_r, orb_raw);
@@ -8454,16 +8717,16 @@ impl Launcher {
                 let settle = p.push_scale(0.90 + 0.10 * pop(a_siri).min(1.0), c.cx(), c.y + 60.0);
                 // close at the left, expand at the right
                 let bk = 0.55 + 0.45 * pop(a_siri);
-                let close = Rect::centered(c.x + 28.0, c.y + 28.0, 26.0, 26.0);
-                disc(&mut p, g_img, g_whole, close.cx(), close.cy(), 13.0 * bk);
+                let close = Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0);
+                disc(&mut p, g_img, g_whole, close.cx(), close.cy(), 17.0 * bk);
                 // closing: the cross turns a quarter round as the card goes
                 let xa = btn_age("close");
                 let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
                 let prev = p.push_rotate(xturn, close.cx(), close.cy());
-                p.icon(Icon::Close, grow(close.inset(7.0), bk * btn_press(xa)), Color::white(0.85));
+                p.icon(Icon::Close, grow(close.inset(10.0), bk * btn_press(xa)), Color::white(0.90));
                 p.pop_local(prev);
-                let ex = Rect::centered(c.right() - 28.0, c.y + 28.0, 26.0, 26.0);
-                disc(&mut p, g_img, g_whole, ex.cx(), ex.cy(), 13.0 * bk);
+                let ex = Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0);
+                disc(&mut p, g_img, g_whole, ex.cx(), ex.cy(), 17.0 * bk);
                 {
                     // two corners pointing out
                     let (x, y) = (ex.cx(), ex.cy());
@@ -8501,7 +8764,7 @@ impl Launcher {
                 hot.area = area;
                 let bub_one = TextStyle::new(13.0, Color::white(0.95));
                 let bub_st = TextStyle::new(13.0, Color::white(0.95)).top().wrap();
-                let ans_st = TextStyle::new(13.5, Color::white(0.92)).top().wrap();
+                let ans_st = TextStyle::new(14.5, Color::white(0.93)).top().wrap();
                 let dim_st = TextStyle::new(13.0, Color::white(0.55));
                 // the turns: what was asked (right), what came back (left)
                 let mut turns: Vec<(&str, String)> = Vec::new();
@@ -8551,9 +8814,8 @@ impl Launcher {
                     if *bh > 0.0 {
                         // the newest question comes in with the card: it rises out of a soft blur
                         let kin = if last { a_siri.clamp(0.0, 1.0) } else { 1.0 };
-                        let b = Rect::new(area.right() - bw, y + 8.0 * (1.0 - kin), *bw, *bh);
-                        p.fill_rounded(b, 16.0, Color::white(0.14));
-                        rim(&mut p, b, 16.0, 0.6);
+                        let b = Rect::new(area.right() - bw - 5.0, y + 8.0 * (1.0 - kin), *bw, *bh);
+                        bubble(&mut p, b, 16.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
                         let qr = Rect::new(b.x + 13.0, b.y + 9.0, b.w - 26.0, b.h - 12.0);
                         if kin < 0.97 {
                             p.text_blurred(q, qr, &bub_st, 4.0 * (1.0 - kin));
@@ -8571,13 +8833,19 @@ impl Launcher {
                     if a.is_empty() {
                         if last && (waiting || failed) {
                             if waiting {
-                                dots(&mut p, area.x + 10.0, y + 11.0, 7.5, spin, 1.0);
+                                let ts = CARD_WAIT.with(|c| {
+                                    let at = c.get().unwrap_or_else(Instant::now);
+                                    c.set(Some(at));
+                                    at.elapsed().as_secs_f32()
+                                });
+                                think_line(&mut p, area.x + 2.5, y + 11.0, 7.5, ts, spin, &dim_st);
+                            } else {
+                                p.text(
+                                    "Looking into it\u{2026}",
+                                    Rect::new(area.x + 26.0, y, area.w - 26.0, 22.0),
+                                    &dim_st,
+                                );
                             }
-                            p.text(
-                                "Looking into it\u{2026}",
-                                Rect::new(area.x + 26.0, y, area.w - 26.0, 22.0),
-                                &dim_st,
-                            );
                         }
                     } else if last && reveal_px < *ah + REVEAL_EDGE {
                         // wiped in from the top: solid down to the front, then bands that fade out and rise as they settle
@@ -8618,6 +8886,8 @@ impl Launcher {
                     if last && done {
                         // copy and ask again, under the newest answer
                         let cp = Rect::centered(area.x + 12.0, y + 17.0, 22.0, 22.0);
+                        // (in a faint capsule, as the share and more buttons are in macOS 27)
+                        p.fill_rounded(Rect::new(area.x - 4.0, y + 3.0, 66.0, 28.0), 14.0, Color::white(0.06));
                         let ag = Rect::centered(area.x + 46.0, y + 17.0, 22.0, 22.0);
                         // copied: the icon turns into a tick that pops in, and back after a moment
                         let ca = btn_age("copy");
@@ -8651,13 +8921,17 @@ impl Launcher {
                 p.pop_clip();
 
                 // the box at the bottom: more, what is typed, the mic
-                let inp = Rect::new(c.x + 14.0, c.bottom() - 24.0 - 48.0, c.w - 28.0, 48.0);
-                p.fill_rounded(inp, 24.0, Color::white(0.09));
-                rim(&mut p, inp, 24.0, 0.8);
-                let plus = Rect::centered(inp.x + 26.0, inp.cy(), 28.0, 28.0);
+                // (the bottom row of macOS 27: a round + button, the "Ask Siri" capsule, a round mic button)
+                let iy = c.bottom() - 46.0;
+                let side = if mini_on { 14.0 } else { 58.0 };
+                let inp = Rect::new(c.x + side, iy - 20.0, c.w - side - 58.0, 40.0);
+                p.fill_rounded(inp, 20.0, Color::white(0.10));
+                rim(&mut p, inp, 20.0, 0.8);
+                let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
+                disc(&mut p, g_img, g_whole, c.right() - 32.0, iy, 18.0 * bk);
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
-                    disc(&mut p, g_img, g_whole, plus.cx(), plus.cy(), 14.0 * bk);
+                    disc(&mut p, g_img, g_whole, plus.cx(), plus.cy(), 18.0 * bk);
                     // attach: the plus turns a quarter round as the files are picked
                     let pa = btn_age("plus");
                     let turn = if pa < 0.45 {
@@ -8667,7 +8941,7 @@ impl Launcher {
                         0.0
                     };
                     let prev = p.push_rotate(turn, plus.cx(), plus.cy());
-                    p.icon(Icon::Plus, grow(plus.inset(8.0), bk * btn_press(pa)), Color::white(0.80));
+                    p.icon(Icon::Plus, grow(plus.inset(10.0), bk * btn_press(pa)), Color::white(0.88));
                     p.pop_local(prev);
                 }
                 if attach_n > 0 && !mini_on {
@@ -8680,9 +8954,9 @@ impl Launcher {
                     );
                 }
                 let ist = TextStyle::new(15.0, Color::white(0.96));
-                let lp = if mini_on { 22.0 } else { 52.0 };
+                let lp = 16.0;
                 let sroom = if self.cfg.gemini.see_screen && !mini_on { 38.0 } else { 0.0 };
-                let ir = Rect::new(inp.x + lp, inp.y, inp.w - lp - 54.0 - sroom, inp.h);
+                let ir = Rect::new(inp.x + lp, inp.y, inp.w - lp - 10.0 - sroom, inp.h);
                 if self.query.is_empty() {
                     let ph = if listening {
                         if busy {
@@ -8705,12 +8979,12 @@ impl Launcher {
                     p.text(&shown, ir, &ist);
                     caret(&mut p, ir.x + qw.min(ir.w) + 1.5, inp.cy(), 20.0, pulse);
                 }
-                hot.mic = mic(&mut p, inp.right() - 32.0, inp.cy(), mic_k, pulse);
+                hot.mic = mic(&mut p, c.right() - 32.0, iy, mic_k, pulse);
                 // the screen button (Settings → Gemini → "Let Siri see your screen"): pressed, the picture of the screen
                 // goes with the next question for sure (otherwise Siri looks only when the question is about the screen)
                 SCREEN_BTN.with(|b| b.set(ZERO));
                 if self.cfg.gemini.see_screen && !mini_on {
-                    let (bx, by) = (inp.right() - 68.0, inp.cy());
+                    let (bx, by) = (inp.right() - 22.0, inp.cy());
                     screen_btn_draw(&mut p, bx, by, SCREEN_ONCE.load(std::sync::atomic::Ordering::Relaxed));
                     SCREEN_BTN.with(|b| b.set(Rect::centered(bx, by, 32.0, 32.0)));
                 }

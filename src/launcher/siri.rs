@@ -551,7 +551,11 @@ impl Win {
                         SetTimer(Some(self.hwnd), T_BEAT, if want_fast { 33 } else { 450 }, None);
                     }
                 }
-                self.draw(gfx);
+                // (the caret only pulses in the window being typed in: nothing to show while it is in the background)
+                let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == self.hwnd;
+                if want_fast || front {
+                    self.draw(gfx);
+                }
                 (Some(LRESULT(0)), false)
             }
             WM_CLOSE => (Some(LRESULT(0)), true),
@@ -784,6 +788,16 @@ impl Win {
         let t = self.born.elapsed().as_secs_f32();
         let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).cos();
         let waiting = self.pending.is_some();
+        // (the thinking words' own clock: from when the question went out)
+        let wait_t = WAIT_AT.with(|c| {
+            if !waiting {
+                c.set(None);
+                return 0.0;
+            }
+            let at = c.get().unwrap_or_else(Instant::now);
+            c.set(Some(at));
+            at.elapsed().as_secs_f32()
+        });
         // iOS 27: the window grows out of the launcher's card, with a small jelly settle at the end
         let gt = match self.from {
             Some(_) => (self.grow_at.elapsed().as_secs_f32() / GROW_S).min(1.0),
@@ -876,30 +890,48 @@ impl Win {
             if ca > 0.001 {
                 p.alpha = ca;
                 p.push_clip(body);
+                // (and round: nothing inside, like the list's fade at the bottom, squares off the corners)
+                let rounded = p.push_round_clip(body, body_r);
                 let listing = self.list.is_some();
                 let white = Color::white(0.96);
 
                 if let Some(list) = &self.list {
-                    // -- Conversations: a big title, the chats by day, search and a new chat at the bottom --------
-                    const ROW: f32 = 74.0;
+                    // -- Conversations (macOS 27): a big title, then the chats as tall squircle cards in two columns
+                    // (when it was, the title in bold, the first words of the answer); the open one is ringed in
+                    // blue; each day starts a new row of them
                     const SEC: f32 = 36.0;
                     const TOP: f32 = 56.0;
+                    const GAP: f32 = 12.0;
                     let area = Rect::new(20.0, HEAD, w - 40.0, h - HEAD);
-                    let mut lay: Vec<(f32, Result<&'static str, usize>)> = Vec::with_capacity(shown.len() + 6);
-                    let mut y_off = TOP;
+                    let cw = ((area.w - GAP) * 0.5).floor();
+                    // (the cards' heights come from how long their words are, not from laying the words out: a long
+                    // list stays cheap)
+                    let lines = |s: &str, px_per_char: f32, most: f32| {
+                        ((s.chars().count() as f32 * px_per_char / (cw - 28.0).max(20.0)).ceil()).clamp(0.0, most)
+                    };
+                    let mut lay: Vec<(Rect, Result<&'static str, usize>)> = Vec::with_capacity(shown.len() + 6);
+                    let mut col_y = [TOP, TOP];
                     let mut last_sec = "";
                     for &i in &shown {
                         let sec = section_of(list[i].at);
                         if sec != last_sec {
-                            lay.push((y_off, Ok(sec)));
-                            y_off += SEC;
+                            let y = col_y[0].max(col_y[1]);
+                            lay.push((Rect::new(0.0, y, area.w, SEC), Ok(sec)));
+                            col_y = [y + SEC, y + SEC];
                             last_sec = sec;
                         }
-                        lay.push((y_off, Err(i)));
-                        y_off += ROW;
+                        let c = &list[i];
+                        let pv_n = c.turns.first().map(|(_, a)| a.chars().count().min(160)).unwrap_or(0);
+                        let tl = lines(&c.title, 9.6, 3.0).max(1.0);
+                        let pl = ((pv_n as f32 * 6.6 / (cw - 28.0).max(20.0)).ceil()).clamp(0.0, 6.0);
+                        let ch =
+                            (40.0 + tl * 21.0 + if pl > 0.0 { 8.0 + pl * 16.0 } else { 0.0 } + 18.0).max(cw * 0.72);
+                        let k = if col_y[1] < col_y[0] { 1 } else { 0 };
+                        lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), Err(i)));
+                        col_y[k] += ch + GAP;
                     }
                     // room under the last one for the floating buttons
-                    let total = y_off + 84.0;
+                    let total = col_y[0].max(col_y[1]) + 84.0;
                     max_scroll = (total - area.h).max(0.0);
                     scroll = scroll.clamp(0.0, max_scroll);
                     p.push_clip(area);
@@ -909,8 +941,9 @@ impl Win {
                         Rect::new(area.x + 4.0, y0 + 4.0, area.w - 8.0, 42.0),
                         &TextStyle::new(30.0, Color::white(0.97)).weight(700),
                     );
-                    let title_st = TextStyle::new(15.0, Color::white(0.95)).semibold();
-                    let prev_st = TextStyle::new(13.0, Color::white(0.50)).top().wrap();
+                    let title_st = TextStyle::new(17.0, Color::white(0.96)).weight(700).top().wrap();
+                    let prev_st = TextStyle::new(12.5, Color::white(0.50)).top().wrap();
+                    let when_st = TextStyle::new(11.5, Color::white(0.45)).semibold();
                     let sec_st = TextStyle::new(13.0, Color::white(0.42)).semibold();
                     if shown.is_empty() {
                         let (big, small) = if self.search && !self.input.trim().is_empty() {
@@ -930,29 +963,38 @@ impl Win {
                             &TextStyle::new(12.5, Color::white(0.42)).center(),
                         );
                     }
-                    for (oy, it) in &lay {
-                        let ry = y0 + oy;
+                    for (lr, it) in &lay {
+                        let r = Rect::new(area.x + lr.x, y0 + lr.y, lr.w, lr.h);
                         // only what shows is drawn (a long list stays cheap)
-                        if ry > area.bottom() || ry + ROW < area.y {
+                        if r.y > area.bottom() || r.bottom() < area.y {
                             continue;
                         }
                         match it {
-                            Ok(sec) => p.text(sec, Rect::new(area.x + 6.0, ry + 12.0, area.w, 20.0), &sec_st),
+                            Ok(sec) => p.text(sec, Rect::new(r.x + 6.0, r.y + 12.0, r.w, 20.0), &sec_st),
                             Err(i) => {
                                 let c = &list[*i];
-                                let r = Rect::new(area.x, ry, area.w, ROW - 6.0);
-                                if c.id == self.chat_id && !self.turns.is_empty() {
-                                    p.fill_rounded(r, 16.0, Color::white(0.07));
+                                let open = c.id == self.chat_id && !self.turns.is_empty();
+                                p.fill_rounded(r, 26.0, Color::rgba(0.12, 0.12, 0.13, 0.97));
+                                super::rim(&mut p, r, 26.0, 0.8);
+                                if open {
+                                    p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
                                 }
-                                let tw = r.w - 58.0;
-                                p.text(&c.title, Rect::new(r.x + 8.0, r.y + 6.0, tw, 21.0), &title_st);
+                                p.text(
+                                    &super::chat_when(c.at),
+                                    Rect::new(r.x + 14.0, r.y + 13.0, r.w - 46.0, 16.0),
+                                    &when_st,
+                                );
+                                let inner = Rect::new(r.x + 14.0, r.y + 34.0, r.w - 28.0, r.h - 34.0 - 14.0);
+                                p.push_clip(inner);
+                                let th = lines(&c.title, 9.6, 3.0).max(1.0) * 21.0;
+                                p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
                                 let pv = c.turns.first().map(|(_, a)| preview(a)).unwrap_or_default();
-                                let pr = Rect::new(r.x + 8.0, r.y + 28.0, tw, 35.0);
-                                p.push_clip(pr);
-                                p.text(&pv, Rect::new(pr.x, pr.y, pr.w, 60.0), &prev_st);
+                                if !pv.is_empty() {
+                                    p.text(&pv, Rect::new(inner.x, inner.y + th + 8.0, inner.w, 200.0), &prev_st);
+                                }
                                 p.pop_clip();
-                                let del = Rect::centered(r.right() - 22.0, r.cy(), 26.0, 26.0);
-                                p.icon(Icon::Trash, del.inset(6.5), Color::white(0.30));
+                                let del = Rect::centered(r.right() - 20.0, r.y + 21.0, 24.0, 24.0);
+                                p.icon(Icon::Trash, del.inset(6.0), Color::white(0.28));
                                 hot.dels.push((del.expand(2.0), *i));
                                 hot.rows.push((r, *i));
                             }
@@ -1019,7 +1061,6 @@ impl Win {
                     let bub_one = TextStyle::new(14.0, Color::white(0.96));
                     let bub_st = TextStyle::new(14.0, Color::white(0.96)).top().wrap();
                     let ans_st = TextStyle::new(15.0, Color::white(0.93)).top().wrap();
-                    let dim_st = TextStyle::new(14.0, Color::white(0.55));
                     if self.turns.is_empty() {
                         p.text(
                             "Ask Siri anything",
@@ -1060,8 +1101,8 @@ impl Win {
                         p.push_clip(area);
                         let mut y = area.y + 12.0 - scroll;
                         for (i, ((t, a), (bw, bh, ah))) in self.turns.iter().zip(&answers).zip(&sizes).enumerate() {
-                            let b = Rect::new(area.right() - bw, y, *bw, *bh);
-                            p.fill_rounded(b, 18.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
+                            let b = Rect::new(area.right() - bw - 5.0, y, *bw, *bh);
+                            super::bubble(&mut p, b, 18.0, Color::rgba(0.17, 0.17, 0.18, 1.0));
                             p.text(&t.q, Rect::new(b.x + 15.0, b.y + 10.0, b.w - 30.0, b.h - 12.0), &bub_st);
                             y += bh + 16.0;
                             if t.files > 0 {
@@ -1083,28 +1124,16 @@ impl Win {
                             }
                             if a.is_empty() {
                                 if waiting && i + 1 == self.turns.len() {
-                                    let ts = self.born.elapsed().as_secs_f32();
-                                    // one dot first, the others grow out of it into the ring
-                                    super::dots_in(
+                                    // the dots and the grey words of what Siri is doing (as in macOS 27)
+                                    super::think_line(
                                         &mut p,
-                                        area.x + 11.0,
+                                        area.x + 3.0,
                                         y + 13.0,
                                         8.0,
+                                        wait_t,
                                         t_spin(self.born),
-                                        1.0,
-                                        (ts / 0.55).min(1.0),
+                                        &TextStyle::new(15.0, Color::white(0.50)),
                                     );
-                                    // the word fades in once the ring has formed, then its light slowly rises and falls
-                                    let la = ((ts - 0.40) / 0.30).clamp(0.0, 1.0)
-                                        * (0.55 + 0.45 * (0.5 - 0.5 * (ts * 3.2).cos()));
-                                    let keep = p.alpha;
-                                    p.alpha = keep * la;
-                                    p.text(
-                                        "Searching",
-                                        Rect::new(area.x + 30.0, y, area.w - 30.0, 26.0),
-                                        &TextStyle { color: Color::white(0.88), ..dim_st },
-                                    );
-                                    p.alpha = keep;
                                 }
                             } else {
                                 let col = if t.err { Color::rgba(1.0, 0.62, 0.58, 0.95) } else { Color::white(0.93) };
@@ -1125,7 +1154,9 @@ impl Win {
                             y += ah;
                             if !a.is_empty() {
                                 let cp = Rect::centered(area.x + 11.0, y + 17.0, 22.0, 22.0);
-                                p.icon(Icon::Copy, cp, Color::white(0.42));
+                                // (in a faint capsule, as the share and more buttons are in macOS 27)
+                                p.fill_rounded(Rect::new(cp.x - 9.0, cp.y - 5.0, 40.0, 32.0), 16.0, Color::white(0.06));
+                                p.icon(Icon::Copy, cp, Color::white(0.55));
                                 hot.copies.push((cp.expand(6.0), i));
                                 y += 34.0;
                             }
@@ -1267,6 +1298,9 @@ impl Win {
                 glass_btn(&mut p, close, false);
                 p.icon(Icon::Close, close.inset(11.0), Color::white(0.85));
                 hot.close = Some(close.expand(4.0));
+                if rounded {
+                    p.pop_round_clip();
+                }
                 p.pop_clip();
             }
         }
@@ -1413,6 +1447,11 @@ fn chevron_left(p: &mut Painter, cx: f32, cy: f32, c: Color) {
 fn magnifier(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
     p.stroke_circle(cx - 1.5 * k, cy - 1.5 * k, 6.5 * k, 2.2 * k, c);
     p.line(cx + 3.3 * k, cy + 3.3 * k, cx + 8.0 * k, cy + 8.0 * k, 2.4 * k, c);
+}
+
+thread_local! {
+    /// When the Siri window started waiting for the answer (the clock of its thinking words).
+    static WAIT_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// The turn of the dots (0 - 1), from when the question was asked.
