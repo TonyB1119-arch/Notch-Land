@@ -644,7 +644,7 @@ pub struct LauncherCfg {
     pub glass_stretch: f32,
     /// How much colour fringe (rainbow) the live glass has at its edges (0 = none, 1 = strong).
     pub glass_fringe: f32,
-    /// Apple's Liquid Glass: how much the live glass blurs (x the usual, 0.25 - 1.5).
+    /// Apple's Liquid Glass: how much every piece of live glass blurs (x the usual, 0 - 3; 0 = no blur).
     pub glass_blur_k: f32,
     /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
     pub glass_tint_hue: f32,

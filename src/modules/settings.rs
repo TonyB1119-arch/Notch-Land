@@ -438,7 +438,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 68] = [
+const DOCK_MAP: [(u8, u8); 69] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -507,6 +507,7 @@ const DOCK_MAP: [(u8, u8); 68] = [
     (1, 22),
     (1, 23),
     (2, 5),
+    (2, 6),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -1901,7 +1902,7 @@ impl Settings {
             dock_row(body, 47, page),
             "Live glass: blur amount",
             l2.glass_blur_k,
-            (0.25, 1.5),
+            (0.0, 3.0),
             format!("{:.0}%", l2.glass_blur_k * 100.0),
             "launcher",
             "glass_blur_k",
@@ -2018,6 +2019,16 @@ impl Settings {
             self.cfg.menubar.grey_tint,
             "menubar",
             "grey_tint",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 68, page),
+            "Glass: blur behind everything (menu bar, menus, Control Center, widgets, dock; 0 = none)",
+            self.cfg.launcher.glass_blur_k,
+            (0.0, 3.0),
+            format!("{:.0}%", self.cfg.launcher.glass_blur_k * 100.0),
+            "launcher",
+            "glass_blur_k",
         );
         toggle_row(
             ui,

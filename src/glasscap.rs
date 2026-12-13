@@ -440,7 +440,8 @@ static LIGHT_FOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, follow: bool, materialize: bool) {
     let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
     use std::sync::atomic::Ordering::Relaxed;
-    BLUR_K.store(ok(blur_k, 0.25, 1.5, 1.0).to_bits(), Relaxed);
+    // (0: no blur at all, clear glass; 3: three times the usual)
+    BLUR_K.store(ok(blur_k, 0.0, 3.0, 1.0).to_bits(), Relaxed);
     TINT_HUE.store(ok(tint_hue, 0.0, 360.0, 210.0).to_bits(), Relaxed);
     TINT_K.store(ok(tint, 0.0, 1.0, 0.0).to_bits(), Relaxed);
     JELLY_K.store(ok(jelly, 0.0, 2.0, 1.0).to_bits(), Relaxed);
