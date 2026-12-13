@@ -891,7 +891,7 @@ impl Win {
                 p.alpha = ca;
                 p.push_clip(body);
                 // (and round: nothing inside, like the list's fade at the bottom, squares off the corners)
-                let rounded = p.push_round_clip(body, body_r);
+                let mut rounded = p.push_round_clip(body, body_r);
                 let listing = self.list.is_some();
                 let white = Color::white(0.96);
 
@@ -1016,6 +1016,28 @@ impl Win {
                             &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)), (0.7, Color::rgba(0.03, 0.03, 0.035, 0.92))],
                         );
                     }
+                    // the glass buttons soften what scrolls under them (Liquid Glass: a light blur, not sharp words)
+                    if gt >= 0.999 && ca >= 0.999 {
+                        // (the clips are let go first: the blur works on what is already in the window)
+                        if rounded {
+                            p.pop_round_clip();
+                        }
+                        p.pop_clip();
+                        let (sbx, nbx) = (
+                            Rect::centered(44.0, h - 42.0, 48.0, 48.0),
+                            Rect::centered(w - 44.0, h - 42.0, 48.0, 48.0),
+                        );
+                        let mut ok = p.frost_under(sbx, 24.0, 1.4) && p.frost_under(nbx, 24.0, 1.4);
+                        if self.search {
+                            let fr = Rect::new(sbx.right() + 10.0, sbx.y, nbx.x - 10.0 - (sbx.right() + 10.0), 48.0);
+                            ok &= p.frost_under(fr, 24.0, 1.4);
+                        }
+                        if !ok && !FROST_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::log!("siri window: the glass buttons could not blur what is under them");
+                        }
+                        p.push_clip(body);
+                        rounded = p.push_round_clip(body, body_r);
+                    }
                     // search at the left, a new chat at the right (round glass), the search field between them
                     let sb = Rect::centered(44.0, h - 42.0, 48.0, 48.0);
                     glass_btn(&mut p, sb, self.search);
@@ -1040,7 +1062,7 @@ impl Win {
                     hot.compose = Some(nb.expand(3.0));
                     if self.search {
                         let fr = Rect::new(sb.right() + 10.0, sb.y, nb.x - 10.0 - (sb.right() + 10.0), 48.0);
-                        p.fill_rounded(fr, 24.0, Color::white(0.10));
+                        p.fill_rounded(fr, 24.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
                         super::rim(&mut p, fr, 24.0, 0.8);
                         let ir = Rect::new(fr.x + 18.0, fr.y, fr.w - 36.0, fr.h);
                         if self.input.is_empty() {
@@ -1190,13 +1212,13 @@ impl Win {
 
                     // -- the box at the bottom: a capsule of glass, + at the left, send at the right -----------------
                     let inp = Rect::new(16.0, h - 16.0 - 52.0, w - 32.0, 52.0);
-                    p.fill_rounded(inp, 26.0, Color::white(0.10));
-                    super::rim(&mut p, inp, 26.0, 0.8);
+                    // (the same smoky glass as the window's buttons, lighter: the window still shows faintly through it)
+                    glass_bar(&mut p, inp, 26.0);
                     let ist = TextStyle::new(15.0, Color::white(0.96));
                     let sroom = if self.cfg.see_screen { 36.0 } else { 0.0 };
                     let ir = Rect::new(inp.x + 50.0, inp.y, inp.w - 50.0 - 60.0 - sroom, inp.h);
                     let plus = Rect::centered(inp.x + 26.0, inp.cy(), 30.0, 30.0);
-                    p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.85));
+                    p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.94));
                     hot.plus = Some(plus.expand(4.0));
                     // the files that go with the next question
                     let mut cx0 = inp.x + 6.0;
@@ -1250,8 +1272,11 @@ impl Win {
                     // the send button: a white circle with a dark arrow once there is something to send
                     let sbr = Rect::centered(inp.right() - 28.0, inp.cy(), 34.0, 34.0);
                     let ready = (!self.input.trim().is_empty() || !self.atts.is_empty()) && !waiting;
-                    p.fill_circle(sbr.cx(), sbr.cy(), 17.0, Color::white(if ready { 0.95 } else { 0.12 }));
-                    let ink = if ready { Color::rgba(0.0, 0.0, 0.0, 0.95) } else { Color::white(0.40) };
+                    // (nothing behind the arrow until there is something to send: then Apple's white circle)
+                    if ready {
+                        p.fill_circle(sbr.cx(), sbr.cy(), 15.0, Color::white(0.95));
+                    }
+                    let ink = if ready { Color::rgba(0.0, 0.0, 0.0, 0.95) } else { Color::white(0.50) };
                     let (ax, ay) = (sbr.cx(), sbr.cy());
                     p.line(ax, ay + 6.5, ax, ay - 6.0, 2.2, ink);
                     p.line(ax, ay - 6.5, ax - 5.5, ay - 1.0, 2.2, ink);
@@ -1261,7 +1286,7 @@ impl Win {
                     S_SCREEN_BTN.with(|b| b.set(None));
                     if self.cfg.see_screen {
                         let (bx, by) = (inp.right() - 66.0, inp.cy());
-                        super::screen_btn_draw(
+                        super::screen_btn_draw_bare(
                             &mut p,
                             bx,
                             by,
@@ -1414,22 +1439,40 @@ thread_local! {
     static S_SCREEN_BTN: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
+/// Said once in notch.log when the glass buttons could not blur what is under them.
+static FROST_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A box of the window's glass (the "Ask Siri" box): the dark smoky glass of its buttons, a soft shadow under it, a
+/// touch of light across its top half and the glass rim; lighter than the buttons, so the window still shows faintly
+/// through it.
+fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
+    p.fill_rounded(Rect::new(r.x - 1.0, r.y + 0.5, r.w + 2.0, r.h + 2.0), rad + 1.0, Color::black(0.18));
+    p.fill_rounded(r, rad, Color::black(0.60));
+    p.fill_rounded(r, rad, Color::rgba(0.20, 0.20, 0.22, 0.55));
+    if let Some(g) = p.path(|b| super::rr(b, r, rad)) {
+        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.08)), (0.5, Color::white(0.0))]);
+    }
+    super::rim(p, r, rad, 1.2);
+}
+
 /// A round button of glass (lit while its mode is on).
 fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     let rad = r.w.min(r.h) * 0.5;
     let (cx, cy) = (r.cx(), r.cy());
-    match s_lens(cx, cy) {
-        // a lens of clear glass: the window's black is cut away under it (it is put back while the lens comes in), a
-        // light frost, and white light on its rim
-        Some(k) => {
-            p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.95 * (1.0 - k) + 0.30 * k));
-            let frost = if lit { 0.22 - 0.06 * k } else { 0.12 - 0.06 * k };
-            p.fill_circle(cx, cy, rad, Color::white(frost));
-            super::lens_rims(p, cx, cy, rad, k);
-        }
-        None => p.fill_circle(cx, cy, rad, Color::white(if lit { 0.22 } else { 0.12 })),
+    // (over a lens the window's black is cut away; it is put back while the lens comes in)
+    let k = s_lens(cx, cy).unwrap_or(0.0);
+    // Apple's Siri window buttons: dark smoky glass (what is under it shows only faintly), a soft shadow under it, a
+    // touch of light across its top half, and the glass rim; lighter while its mode is on
+    p.fill_circle(cx, cy + 1.5, rad + 1.0, Color::black(0.22));
+    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.95 * (1.0 - k) + 0.45 * k));
+    p.fill_circle(cx, cy, rad, Color::rgba(0.20, 0.20, 0.22, if lit { 0.95 } else { 0.62 }));
+    if lit {
+        p.fill_circle(cx, cy, rad, Color::white(0.10));
     }
-    super::rim(p, r, rad, 0.8);
+    if let Some(g) = p.path(|b| super::rr(b, r, rad)) {
+        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.10)), (0.5, Color::white(0.0))]);
+    }
+    super::rim(p, r, rad, 1.4);
 }
 
 /// `r` grown (or shrunk) by `k` about its middle.

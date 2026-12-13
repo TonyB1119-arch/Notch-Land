@@ -2383,11 +2383,23 @@ fn screen_tool_json() -> serde_json::Value {
 
 /// The screen button (Siri's card and window): a small glass circle with a screen on its stand; white while it is on.
 pub(super) fn screen_btn_draw(p: &mut Painter, bx: f32, by: f32, on: bool) {
+    screen_btn_paint(p, bx, by, on, false);
+}
+
+/// The screen button inside the Siri window's box: nothing behind the symbol while it is off, as the box's other
+/// symbols have it.
+pub(super) fn screen_btn_draw_bare(p: &mut Painter, bx: f32, by: f32, on: bool) {
+    screen_btn_paint(p, bx, by, on, true);
+}
+
+fn screen_btn_paint(p: &mut Painter, bx: f32, by: f32, on: bool, bare: bool) {
     let s = btn_press(btn_age("screen"));
     let br = 14.0 * s;
-    p.fill_circle(bx, by, br, if on { Color::white(0.92) } else { Color::white(0.10) });
-    lens_rims(p, bx, by, br, if on { 0.5 } else { 0.8 });
-    let ink = if on { Color::rgba(0.05, 0.05, 0.07, 0.95) } else { Color::white(0.80) };
+    if on || !bare {
+        p.fill_circle(bx, by, br, if on { Color::white(0.92) } else { Color::white(0.10) });
+        lens_rims(p, bx, by, br, if on { 0.5 } else { 0.8 });
+    }
+    let ink = if on { Color::rgba(0.05, 0.05, 0.07, 0.95) } else { Color::white(if bare { 0.88 } else { 0.80 }) };
     let sr = Rect::centered(bx, by - 1.5 * s, 13.0 * s, 9.0 * s);
     p.stroke_rounded(sr, 2.0 * s, 1.5, ink);
     p.line(bx, sr.bottom(), bx, sr.bottom() + 2.5 * s, 1.5, ink);
@@ -4059,11 +4071,14 @@ fn tail(s: &str, n: usize) -> String {
     }
 }
 
-/// The edge of a piece of glass: a plain, faint line (no lit rim).
+/// The edge of a piece of glass: Apple's Liquid Glass rim (a fine line of light, brightest where it faces the light,
+/// and a soft glow inside it).
 fn rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
-    let rad = rad.min(r.w * 0.5).min(r.h * 0.5);
-    p.stroke_rounded(r.inset(0.5), (rad - 0.5).max(0.0), 1.0, Color::white(0.075 * k));
+    p.glass_rim(r, rad, 0.6 * k, GLASS_LIGHT);
 }
+
+/// Where the light on the launcher's glass comes from (the top right, as its lit edges have it).
+const GLASS_LIGHT: (f32, f32) = (0.70, -0.71);
 
 /// The edge of the launcher's glass the way the control center's tiles have it: light at the top left and the
 /// bottom right corners, fading out toward the middle of each side.
@@ -4925,29 +4940,7 @@ pub(super) fn lens_rims(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32) {
     if k <= 0.01 || rad < 3.0 {
         return;
     }
-    for (mid, span, peak) in [(-45.0f32, 70.0f32, 0.85f32), (135.0, 70.0, 0.60)] {
-        const N: usize = 20;
-        let rr_ = rad - 0.7;
-        for i in 0..N {
-            let (f0, f1) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
-            let fm = (f0 + f1) * 0.5;
-            let fall = 1.0 - (2.0 * fm - 1.0).abs();
-            let al = peak * fall * fall * k;
-            if al < 0.01 {
-                continue;
-            }
-            let (a_0, a_1) = ((mid - span + 2.0 * span * f0).to_radians(), (mid - span + 2.0 * span * f1).to_radians());
-            p.line(
-                cx + rr_ * a_0.cos(),
-                cy + rr_ * a_0.sin(),
-                cx + rr_ * a_1.cos(),
-                cy + rr_ * a_1.sin(),
-                1.5,
-                Color::white(al),
-            );
-        }
-    }
-    p.stroke_circle(cx, cy, rad - 0.5, 1.0, Color::white(0.12 * k));
+    p.glass_rim(Rect::centered(cx, cy, rad * 2.0, rad * 2.0), rad, k, GLASS_LIGHT);
 }
 
 /// A round button of dark glass: it blurs what is behind it (the blurred copy of the screen, when there is one),
@@ -4973,30 +4966,8 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
         p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
         lens_rims(p, cx, cy, rad, lk);
     }
-    p.stroke_circle(cx, cy, rad - 0.5, 1.0, Color::white(0.05));
-    // the two rims: brightest at the middle of the arc, fading to nothing at both ends
-    for (mid, span, peak) in [(-45.0f32, 62.0f32, 0.62f32), (135.0, 62.0, 0.46)] {
-        const N: usize = 18;
-        let rr_ = rad - 0.6;
-        for i in 0..N {
-            let (f0, f1) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
-            let fm = (f0 + f1) * 0.5;
-            let fall = 1.0 - (2.0 * fm - 1.0).abs();
-            let al = peak * fall * fall;
-            if al < 0.01 {
-                continue;
-            }
-            let (a_0, a_1) = ((mid - span + 2.0 * span * f0).to_radians(), (mid - span + 2.0 * span * f1).to_radians());
-            p.line(
-                cx + rr_ * a_0.cos(),
-                cy + rr_ * a_0.sin(),
-                cx + rr_ * a_1.cos(),
-                cy + rr_ * a_1.sin(),
-                1.3,
-                Color::white(al),
-            );
-        }
-    }
+    // its rim: the real glass edge (handed over to the lens's as it comes in)
+    p.glass_rim(r, rad, 0.85 * (1.0 - lk), GLASS_LIGHT);
 }
 
 /// One piece of glass: Windows' live blur (or the blurred copy of the screen) under a dark tint.

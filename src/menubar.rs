@@ -432,56 +432,22 @@ pub(crate) fn tahoe_glass() -> bool {
     TAHOE_GLASS.load(Ordering::Relaxed)
 }
 
-/// The macOS 26 rim (from the screenshots): brightest at the top left and bottom right corners, dimmer down the long edges, a
-/// second fine line of light just inside it (so the glass reads as thick), a faint rainbow where the edge bends the light, a
-/// soft glow inside the rim and only a breath of shadow outside.
+/// The macOS 26 rim, as real glass: a fine line of light at the edge, brightest where it faces the light (the top left)
+/// and again on the far side, a soft glow inside it where the glass curves down, and only a breath of shadow outside.
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
     for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
         p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
     }
-    let at = |i: f32| (r.inset(i), (rad - i).max(0.0));
-    // a soft glow just inside the rim
-    let (g, gr) = at(4.0);
-    p.stroke_rounded_lit_corners(
-        g,
-        gr,
-        6.0,
-        &[(0.0, Color::white(0.08)), (0.3, Color::white(0.0)), (0.7, Color::white(0.0)), (1.0, Color::white(0.065))],
-    );
-    // the rainbow: blue toward the top left, warm toward the other corners
-    let (c, cr) = at(1.7);
-    p.stroke_rounded_lit_corners(
-        c,
-        cr,
-        1.2,
-        &[
-            (0.0, Color::rgba(0.55, 0.78, 1.0, 0.24)),
-            (0.5, Color::rgba(1.0, 0.86, 0.45, 0.20)),
-            (1.0, Color::rgba(1.0, 0.62, 0.72, 0.20)),
-        ],
-    );
-    // the second, finer line of light inside the rim
-    let (s, sr) = at(2.4);
-    p.stroke_rounded_lit_corners(
-        s,
-        sr,
-        1.0,
-        &[(0.0, Color::white(0.30)), (0.35, Color::white(0.05)), (0.65, Color::white(0.05)), (1.0, Color::white(0.26))],
-    );
-    // the rim itself
-    let (e, er) = at(0.75);
-    p.stroke_rounded_lit_corners(
-        e,
-        er,
-        1.5,
-        &[
-            (0.0, Color::white(0.72)),
-            (0.22, Color::white(0.34)),
-            (0.5, Color::white(0.18)),
-            (0.78, Color::white(0.32)),
-            (1.0, Color::white(0.64)),
-        ],
-    );
+    p.glass_rim(r, rad, 1.0, cc_light_dir(r));
+}
+
+/// Where the light on the glass comes from: the pointer (the setting), else from above, a touch from the left (as on
+/// Apple's Control Center: the top and bottom edges lit, the ends of a capsule only a faint dark line).
+fn cc_light_dir(r: Rect) -> (f32, f32) {
+    match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
+        Some((lx, ly)) if (lx - r.cx()).abs() + (ly - r.cy()).abs() > 1.0 => (lx - r.cx(), ly - r.cy()),
+        _ => (-0.15, -0.99),
+    }
 }
 
 /// The thick look's edge, as in the video: lit from above, so a bright line along the top and the bottom fading down
@@ -528,9 +494,8 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
 
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
     let k = cc_light();
-    if k > 0.01 {
-        p.fill_rounded(r, rad, Color::black(0.16 * k));
-    }
+    // (as Apple's: the glass only a touch darker than what is behind it, never milky)
+    p.fill_rounded(r, rad, Color::black(0.04 + 0.06 * k));
     // (the macOS 26 look: a lighter, milky body over the live glass, brightest at the top)
     if tahoe_glass() && crate::glasscap::running() {
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
@@ -538,7 +503,7 @@ fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
                 &g,
                 r.y,
                 r.bottom(),
-                &[(0.0, Color::white(0.11)), (0.5, Color::white(0.06)), (1.0, Color::white(0.075))],
+                &[(0.0, Color::white(0.05)), (0.5, Color::white(0.02)), (1.0, Color::white(0.03))],
             );
         }
     }
@@ -6122,7 +6087,8 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
             (white, Color::rgba(0.10, 0.10, 0.12, 1.0))
         }
     } else {
-        (Color::white(0.22), white)
+        // (no circle behind it while off: the symbol sits right on the glass)
+        (Color::white(0.0), white)
     };
     match icon {
         // (the blue symbol keeps its blue, even in the monochrome look)
@@ -6333,7 +6299,6 @@ fn draw_ctl(
                 p.icon(big, Rect::centered(track.right() + 22.0, track.cy(), 22.0, 22.0), Color::white(0.8));
                 if c == Ctl::Sound {
                     let out = Rect::centered(r.right() - 29.0, r.y + 52.0, 35.0, 35.0);
-                    p.fill_circle(out.cx(), out.cy(), 17.5, Color::white(0.22));
                     p.icon(Icon::Headphones, out.center_square(20.0), white);
                 }
                 if !edit {

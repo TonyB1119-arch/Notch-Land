@@ -301,6 +301,12 @@ pub struct Res {
     shadow_sq: Option<ID2D1Bitmap1>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
     realizations: std::cell::RefCell<HashMap<RKey, (ID2D1GeometryRealization, u64)>>,
+    /// Glass rims worked out once per corner (see `Painter::glass_rim`): the picture, its size, where its middle is,
+    /// how far it reaches outside the shape, and the frame it was last used.
+    bevels: std::cell::RefCell<BevelCache>,
+    /// The spare picture and the blur for `Painter::frost_under` (the blur belongs to the drawing it was made on).
+    frost: Option<(u32, u32, ID2D1Bitmap1)>,
+    frost_fx: Option<(ID2D1DeviceContext, ID2D1Effect)>,
     frame: u64,
     /// The fade masks and the full-strip rectangle used by `bake_band`, made once per strip height.
     band_mask: Option<(u32, Vec<ID2D1LinearGradientBrush>)>,
@@ -400,6 +406,9 @@ impl Res {
                 shadow: None,
                 shadow_sq: None,
                 realizations: std::cell::RefCell::new(HashMap::new()),
+                bevels: std::cell::RefCell::new(HashMap::new()),
+                frost: None,
+                frost_fx: None,
                 frame: 0,
                 band_mask: None,
                 band_geo: None,
@@ -426,6 +435,9 @@ impl Res {
         // after a while with nothing on screen, give back everything that can be rebuilt on demand
         self.layouts.clear();
         self.realizations.borrow_mut().clear();
+        self.bevels.borrow_mut().clear();
+        self.frost = None;
+        self.frost_fx = None;
         if let Ok(mut pool) = self.rim_pool.lock() {
             pool.clear();
         }
@@ -441,6 +453,7 @@ impl Res {
             self.bitmaps.retain(|_, b| f - b.last_used < 300);
             self.layouts.retain(|_, l| f - l.3 < 120);
             self.realizations.borrow_mut().retain(|_, r| f - r.1 < 300);
+            self.bevels.borrow_mut().retain(|_, b| f - b.4 < 300);
         }
     }
 
@@ -1669,6 +1682,202 @@ impl<'a> Painter<'a> {
         if let Some(pic) = self.res.rim_pic(0, 0, w, h, 2, px, 1.0) {
             self.draw_rim_to(&pic, dst, opacity);
         }
+    }
+
+    /// Apple's Liquid Glass rim on a rounded shape (`r`, `radius`; smooth corners when `smooth` is on), as measured from
+    /// Apple's Control Center: a line of light about one px wide at the edge, bright where it faces the light and on
+    /// the far side, mostly added to what is behind so it takes on its colour; a soft glow inside it, strongest on the
+    /// far side; and a faint dark line where the light does not reach, so the outline never has a gap. `dir` points toward the
+    /// light, `k` is how strong. Each corner is worked out once and kept as a small picture, stretched over any size
+    /// in nine pieces: a rim costs a few picture draws a frame instead of several outlines.
+    pub fn glass_rim(&self, r: Rect, radius: f32, k: f32, dir: (f32, f32)) {
+        let a = k.min(1.5) * self.alpha;
+        if a <= 0.002 || r.w < 2.0 || r.h < 2.0 {
+            return;
+        }
+        let sc = self.scale.max(0.5);
+        let budget = r.w.min(r.h) * 0.5;
+        let rad = radius.min(budget).max(0.0);
+        // (kept by the corner's size in whole device px, its smoothing in eighths, the glow's width, the light's
+        // direction in 32 steps and the screen's scale: a shape that changes size as it moves reuses a few pictures, not a new one a frame)
+        let rad_px = (rad * sc).round();
+        let sm =
+            if self.smooth && rad > 0.01 { ((budget / rad - 1.0).clamp(0.0, 1.0) * 8.0).round() / 8.0 } else { 0.0 };
+        let reach_px = ((1.0 + sm) * rad_px).min((budget * sc).ceil());
+        let band_px = ((0.2 * rad + 1.5).clamp(3.0, 8.5).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0;
+        let q = |v: f32| (v * 4.0).round().max(0.0) as u32;
+        let step = (dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0).round() as i32;
+        let ang = step as f32 / 32.0 * std::f32::consts::TAU;
+        let key = (
+            q(rad_px),
+            q(reach_px),
+            (sm * 8.0) as u32,
+            q(band_px),
+            step.rem_euclid(32) as u32 + 32 * (sc * 8.0).round() as u32,
+        );
+        let frame = self.res.frame;
+        let mut cache = self.res.bevels.borrow_mut();
+        if !cache.contains_key(&key) {
+            let (n, c, o, px) = bevel_pixels(
+                key.0 as f32 / 4.0,
+                key.1 as f32 / 4.0,
+                key.2 as f32 / 8.0,
+                key.3 as f32 / 4.0,
+                sc,
+                ang.cos(),
+                ang.sin(),
+            );
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let made = unsafe {
+                self.dc.CreateBitmap(
+                    D2D_SIZE_U { width: n as u32, height: n as u32 },
+                    Some(px.as_ptr() as *const std::ffi::c_void),
+                    (n * 4) as u32,
+                    &props,
+                )
+            };
+            let Ok(bmp) = made else { return };
+            // (at most 32 kept: the one unused longest goes)
+            if cache.len() >= 32 {
+                if let Some(old) = cache.iter().min_by_key(|(_, v)| v.4).map(|(k, _)| *k) {
+                    cache.remove(&old);
+                }
+            }
+            cache.insert(key, (bmp, n, c, o, frame));
+        }
+        let Some(e) = cache.get_mut(&key) else { return };
+        e.4 = frame;
+        let (n, c, ol) = (e.1 as f32, e.2 as f32, e.3 as f32 / sc);
+        let Ok(b) = e.0.cast::<ID2D1Bitmap>() else { return };
+        drop(cache);
+        // (the picture reaches a little outside the shape, so the edge's line is smooth there)
+        let r = Rect::new(r.x - ol, r.y - ol, r.w + 2.0 * ol, r.h + 2.0 * ol);
+        // the corners as they are, the middle row and column stretched; the pieces meet on whole device pixels
+        let snap = |v: f32| (v * sc).round() / sc;
+        let cl = c / sc;
+        let xl = snap(r.x + cl.min(r.w * 0.5));
+        let xr = snap(r.right() - cl.min(r.w * 0.5)).max(xl);
+        let yt = snap(r.y + cl.min(r.h * 0.5));
+        let yb = snap(r.bottom() - cl.min(r.h * 0.5)).max(yt);
+        let lw = ((xl - r.x) * sc).clamp(0.0, n);
+        let rw = ((r.right() - xr) * sc).clamp(0.0, n);
+        let th = ((yt - r.y) * sc).clamp(0.0, n);
+        let bh = ((r.bottom() - yb) * sc).clamp(0.0, n);
+        let piece = |d: [f32; 4], s: [f32; 4]| {
+            if d[2] - d[0] > 0.01 && d[3] - d[1] > 0.01 && s[2] > s[0] && s[3] > s[1] {
+                let dst = D2D_RECT_F { left: d[0], top: d[1], right: d[2], bottom: d[3] };
+                let src = D2D_RECT_F { left: s[0], top: s[1], right: s[2], bottom: s[3] };
+                unsafe {
+                    self.dc.DrawBitmap(&b, Some(&dst), a, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                }
+            }
+        };
+        let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
+        piece([x0, y0, xl, yt], [0.0, 0.0, lw, th]);
+        piece([xr, y0, x1, yt], [n - rw, 0.0, n, th]);
+        piece([x0, yb, xl, y1], [0.0, n - bh, lw, n]);
+        piece([xr, yb, x1, y1], [n - rw, n - bh, n, n]);
+        piece([xl, y0, xr, yt], [c, 0.0, c + 1.0, th]);
+        piece([xl, yb, xr, y1], [c, n - bh, c + 1.0, n]);
+        piece([x0, yt, xl, yb], [0.0, c, lw, c + 1.0]);
+        piece([xr, yt, x1, yb], [n - rw, c, n, c + 1.0]);
+    }
+
+    /// Blurs what has been drawn so far inside the rounded shape `r` (logical units) by `sigma` (logical px), in
+    /// place: a glass button over the window's own content (a list scrolling under it) shows it softened, as Apple's
+    /// Liquid Glass does, instead of sharp. Only where no clip layer is open (an axis-aligned clip is fine). False
+    /// when it could not be done (nothing is changed then).
+    pub fn frost_under(&mut self, r: Rect, radius: f32, sigma: f32) -> bool {
+        let m = self.local * self.base;
+        let sc = m.M11.abs().max(0.1);
+        unsafe {
+            let Ok(target) = self.dc.GetTarget() else { return false };
+            let Ok(tb) = target.cast::<ID2D1Bitmap1>() else { return false };
+            let size = tb.GetPixelSize();
+            let (dx, dy, dw, dh) = (r.x * m.M11 + m.M31, r.y * m.M22 + m.M32, r.w * m.M11, r.h * m.M22);
+            let pad = sigma * sc * 3.5 + 2.0;
+            let x0 = (dx - pad).floor().max(0.0) as u32;
+            let y0 = (dy - pad).floor().max(0.0) as u32;
+            let x1 = ((dx + dw + pad).ceil().max(0.0) as u32).min(size.width);
+            let y1 = ((dy + dh + pad).ceil().max(0.0) as u32).min(size.height);
+            if x1 <= x0 + 2 || y1 <= y0 + 2 {
+                return false;
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            if !self.res.frost.as_ref().is_some_and(|f| f.0 >= w && f.1 >= h) {
+                let (cw, ch) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: ManuallyDrop::new(None),
+                };
+                let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: cw, height: ch }, None, 0, &props) else {
+                    return false;
+                };
+                self.res.frost = Some((cw, ch, b));
+            }
+            let Some((_, _, spare)) = self.res.frost.clone() else { return false };
+            // (the blur belongs to the drawing it was made on)
+            if !self.res.frost_fx.as_ref().is_some_and(|(d, _)| *d == self.dc) {
+                let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return false };
+                // (border: hard, so the piece's own edges do not fade)
+                let _ = fx.SetValue(2, D2D1_PROPERTY_TYPE_ENUM, &1u32.to_le_bytes());
+                self.res.frost_fx = Some((self.dc.clone(), fx));
+            }
+            let Some((_, fx)) = self.res.frost_fx.clone() else { return false };
+            // what has been drawn so far, from the window into the spare picture
+            if self.dc.Flush(None, None).is_err() {
+                return false;
+            }
+            let src = D2D_RECT_U { left: x0, top: y0, right: x1, bottom: y1 };
+            if spare.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), &tb, Some(&src)).is_err() {
+                return false;
+            }
+            let _ = fx.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &(sigma * sc).to_le_bytes());
+            fx.SetInput(0, &spare, true);
+            let Ok(out) = fx.GetOutput() else { return false };
+            let ibp = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 },
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let bp = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2::translation(x0 as f32, y0 as f32) };
+            let Ok(brush) = self.dc.CreateImageBrush(&out, &ibp, Some(&bp)) else { return false };
+            let rd = Rect::new(dx, dy, dw, dh);
+            let rr = radius * sc;
+            let smooth = self.smooth;
+            let Some(g) = self.path(|pb| {
+                if smooth {
+                    pb.smooth_rounded_rect(rd, rr);
+                } else {
+                    pb.rounded_rect(rd, rr, true);
+                }
+            }) else {
+                return false;
+            };
+            // the softened picture takes the place of what was there (inside the shape only)
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.dc.FillGeometry(&g, &brush, None);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.dc.SetTransform(&m);
+        }
+        true
     }
 
     /// Fill a rounded card with a part of a small picture, stretched smoothly by the graphics card. The picture
@@ -3013,4 +3222,181 @@ impl<'a> Painter<'a> {
             self.dc.SetTransform(&restore);
         }
     }
+}
+
+/// The glass rims kept (see `Painter::glass_rim`): by corner, the picture, its size, its middle, how far it reaches
+/// outside the shape and when last used.
+type BevelCache = HashMap<(u32, u32, u32, u32, u32), (ID2D1Bitmap1, usize, usize, usize, u64)>;
+
+/// One glass rim, worked out pixel by pixel (Apple's Liquid Glass edge): a rounded rectangle's corner and a little of its
+/// straight edges, `n` x `n` premultiplied BGRA, made to be stretched over any size (nine pieces: the corners as they
+/// are, the middle row and column stretched). The edge is lit as Apple's is (measured from its Control Center): a line
+/// of light about one px wide right at the edge, bright where it faces the light (`lx`, `ly`: toward it) and where it
+/// faces away, a soft glow inside it, and a faint dark line where the light does not reach. The light is mostly added to what is
+/// behind rather than laid over it, so it takes on its colour. It reaches `o` px outside the shape (returned).
+/// `rad` the corner's radius, `p` how far along each edge the corner's curve reaches and `sm` its smoothing (Apple's
+/// continuous corners, as `smooth_rounded_rect` makes them; 0 a plain round corner), all in device px; `px1` one
+/// logical px in device px.
+pub(crate) fn bevel_pixels(
+    rad: f32,
+    p: f32,
+    sm: f32,
+    band: f32,
+    px1: f32,
+    lx: f32,
+    ly: f32,
+) -> (usize, usize, usize, Vec<u32>) {
+    // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
+    // top edge along +x and the left edge along +y; the glass is at +x, +y
+    let s = sm.clamp(0.0, 1.0);
+    let arc = 90.0 * (1.0 - s);
+    let arc_len = (arc * 0.5f32).to_radians().sin() * rad * std::f32::consts::SQRT_2;
+    let alpha = (90.0 - arc) * 0.5;
+    let p34 = rad * (alpha * 0.5f32).to_radians().tan();
+    let beta = 45.0 * s;
+    let c = p34 * beta.to_radians().cos();
+    let d = c * beta.to_radians().tan();
+    let b = ((p - arc_len - c - d) / 3.0).max(0.0);
+    let a = 2.0 * b;
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(80);
+    let far = p + band + 4.0 * px1 + 8.0;
+    pts.push((far, 0.0));
+    let cubic = |pts: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
+        for i in 1..=20 {
+            let t = i as f32 / 20.0;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            pts.push((w0 * p0.0 + w1 * p1.0 + w2 * p2.0 + w3 * p3.0, w0 * p0.1 + w1 * p1.1 + w2 * p2.1 + w3 * p3.1));
+        }
+    };
+    let e1 = (p - a - b - c, d);
+    let e2 = (d, p - a - b - c);
+    pts.push((p, 0.0));
+    cubic(&mut pts, (p, 0.0), (p - a, 0.0), (p - a - b, 0.0), e1);
+    if s < 0.999 {
+        // the round part, about the centre (rad, rad)
+        // (the short way round, from the top edge's side to the left edge's)
+        let a0 = (e1.1 - rad).atan2(e1.0 - rad);
+        let a1 = (e2.1 - rad).atan2(e2.0 - rad);
+        let mut da = a1 - a0;
+        while da > std::f32::consts::PI {
+            da -= std::f32::consts::TAU;
+        }
+        while da < -std::f32::consts::PI {
+            da += std::f32::consts::TAU;
+        }
+        let a1 = a0 + da;
+        for i in 1..=16 {
+            let t = a0 + (a1 - a0) * i as f32 / 16.0;
+            pts.push((rad + rad * t.cos(), rad + rad * t.sin()));
+        }
+    }
+    cubic(&mut pts, e2, (0.0, p - a - b), (0.0, p - a), (0.0, p));
+    pts.push((0.0, far));
+    // -- the picture: the corner, plus one straight row and column, plus the other three corners mirrored
+    // (the picture reaches `o` px outside the shape too, so the edge's line is smooth there)
+    let o = (1.6 * px1).ceil() as usize;
+    let of = o as f32;
+    let cpx = (p.max(band + 3.0 * px1).ceil() as usize) + 2 + o;
+    let n = 2 * cpx + 1;
+    let ln = (lx * lx + ly * ly).sqrt().max(1e-4);
+    let (lx, ly) = (lx / ln, ly / ln);
+    let line_w = 0.90 * px1;
+    let dark_at = band + 1.5 * px1;
+    let dark_w = 2.4 * px1;
+    // the distance to the outline and its outward direction are worked out for one corner only (the others are
+    // its mirror images): (signed distance, x, y of the direction)
+    let qn = cpx + 1;
+    let mut quad = vec![(f32::MIN, 0.0f32, 0.0f32); qn * qn];
+    let reach_out = dark_at + 3.0 * dark_w;
+    for qy in 0..qn {
+        let cy = qy as f32 + 0.5 - of;
+        for qx in 0..qn {
+            let cx = qx as f32 + 0.5 - of;
+            // (deep inside along a straight edge: nothing to draw)
+            if cx >= p && cy >= p && cx.min(cy) > reach_out {
+                continue;
+            }
+            let (mut best, mut bx, mut by, mut inside) = (f32::MAX, 0.0f32, 0.0f32, true);
+            for w in pts.windows(2) {
+                let (x0, y0) = w[0];
+                let (dx, dy) = (w[1].0 - x0, w[1].1 - y0);
+                let l2 = (dx * dx + dy * dy).max(1e-9);
+                let t = (((cx - x0) * dx + (cy - y0) * dy) / l2).clamp(0.0, 1.0);
+                let (qx2, qy2) = (x0 + dx * t, y0 + dy * t);
+                let dd = (cx - qx2) * (cx - qx2) + (cy - qy2) * (cy - qy2);
+                if dd < best {
+                    best = dd;
+                    bx = qx2;
+                    by = qy2;
+                    // the glass is on the side (dy, -dx) of the outline's direction
+                    inside = (cx - qx2) * dy - (cy - qy2) * dx >= 0.0;
+                }
+            }
+            let dist = best.sqrt();
+            let sd = if inside { dist } else { -dist };
+            // the edge's outward direction (from the pixel to the edge)
+            let (mut nx, mut ny) = if dist > 1e-3 { ((bx - cx) / dist, (by - cy) / dist) } else { (-0.7071, -0.7071) };
+            if !inside {
+                nx = -nx;
+                ny = -ny;
+            }
+            quad[qy * qn + qx] = (sd, nx, ny);
+        }
+    }
+    let mut out = vec![0u32; n * n];
+    for yy in 0..n {
+        let (qy, fy) = if yy < cpx {
+            (yy, 1.0)
+        } else if yy > cpx {
+            (n - 1 - yy, -1.0)
+        } else {
+            (cpx, 1.0)
+        };
+        for xx in 0..n {
+            let (qx, fx) = if xx < cpx {
+                (xx, 1.0)
+            } else if xx > cpx {
+                (n - 1 - xx, -1.0)
+            } else {
+                (cpx, 1.0)
+            };
+            let (sd, nx, ny) = quad[qy * qn + qx];
+            if sd < -of || sd > reach_out {
+                continue;
+            }
+            let cov = (sd + 0.5).clamp(0.0, 1.0);
+            // (turned back for a mirrored corner)
+            let (nx, ny) = (nx * fx, ny * fy);
+            let f = nx * lx + ny * ly;
+            let front = f.max(0.0).powf(2.0);
+            let back = (-f).max(0.0).powf(2.0);
+            let side = 1.0 - front.max(back);
+            let din = sd.max(0.0);
+            // (measured from Apple's Control Center) a line of light about one px wide right at the edge, bright where
+            // the edge faces the light and on the far side; a soft glow inside it that fades over about six px,
+            // strongest on the far side; and where the light does not reach, a faint dark line instead, so the
+            // outline never has a gap
+            let line = (-((din - 0.6 * px1) / line_w).powi(2)).exp();
+            let glow = if din < band { (1.0 - din / band).powi(2) } else { 0.0 };
+            let lit = line * (0.34 * front + 0.36 * back) + glow * (0.01 + 0.08 * front + 0.20 * back);
+            let dk = line * 0.24 * side * side;
+            // colour: a touch cool where it faces the light, a touch warm on the far side
+            let wsum = front + back + 1e-4;
+            let tint = [
+                (0.95 * front + 1.0 * back) / wsum,
+                (0.98 * front + 0.97 * back) / wsum,
+                (1.0 * front + 0.93 * back) / wsum,
+            ];
+            let tw = (front + back).min(1.0);
+            let col = [1.0 - tw + tw * tint[0], 1.0 - tw + tw * tint[1], 1.0 - tw + tw * tint[2]];
+            // the light is mostly added to what is behind (so it takes on its colour: light blue over blue), only
+            // partly laid over it; the dark line is laid over
+            let aw = (lit * cov).clamp(0.0, 1.0);
+            let at = (aw * 0.30 + (dk * cov).clamp(0.0, 1.0) * (1.0 - aw)).clamp(0.0, 1.0);
+            let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            out[yy * n + xx] = (to8(at) << 24) | (to8(col[0] * aw) << 16) | (to8(col[1] * aw) << 8) | to8(col[2] * aw);
+        }
+    }
+    (n, cpx, o, out)
 }
