@@ -434,10 +434,13 @@ pub(crate) fn tahoe_glass() -> bool {
 
 /// The macOS 26 rim, as real glass: a fine line of light at the edge, brightest where it faces the light (the top left)
 /// and again on the far side, a soft glow inside it where the glass curves down, and only a breath of shadow outside.
+/// How bright the clear glass's rim is: the same on every piece, whatever is behind the Control Center.
+const RIM_LIGHT: f32 = 0.6;
+
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
     // (the clear look: Apple's rim, as measured: no shadow outside, a fine line of light, stronger over a light screen)
     if clear_glass() {
-        p.glass_rim(r, rad, 0.35 + 0.6 * cc_light(), cc_light_dir(r));
+        p.glass_rim(r, rad, RIM_LIGHT, cc_light_dir(r));
         return;
     }
     for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
@@ -497,13 +500,15 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
     skin(p, r, rad, false);
 }
 
+/// The clear glass's tint (see `skin`): the grey it is drawn toward, and how far (less grey over a dark screen than 542).
+const TINT_GREY: f32 = 0.33;
+const TINT_SHARE: f32 = 0.31;
+
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
-    let k = cc_light();
-    // (Apple's tint, as measured on its Control Center: what is behind is drawn toward a soft grey, a light one over a
-    // dark screen and a dark one over a light screen)
-    let kk = k * k * k;
-    let g = 0.58 + (0.15 - 0.58) * kk;
-    p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
+    // (Apple's tint, as one blend for every screen: what is behind is drawn about a third of the way toward a soft grey,
+    // so a dark screen lifts a little and a light one darkens a little; each piece takes it from what is right behind
+    // it, not from what is behind the Control Center)
+    p.fill_rounded(r, rad, Color::rgba(TINT_GREY, TINT_GREY, TINT_GREY, TINT_SHARE));
     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
     if !crate::glasscap::running() {
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
