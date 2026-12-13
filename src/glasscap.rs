@@ -605,6 +605,32 @@ fn clock_ms() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// Notes to find the flashing, in notch.log: for the first 10 minutes after the live glass first starts (at most 20 a
+/// second), each time it does something that could make it flash, with the time.
+pub(crate) fn diag(what: std::fmt::Arguments) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let t = clock_ms();
+    if t > 600_000 {
+        return;
+    }
+    if SEC.swap(t / 1000, Relaxed) != t / 1000 {
+        N.store(0, Relaxed);
+    }
+    if N.fetch_add(1, Relaxed) < 20 {
+        crate::log!("glass diag {}.{:03}s: {}", t / 1000, t % 1000, what);
+    }
+}
+
+/// A window's kind (its class name), for the notes.
+pub(crate) fn win_kind(hwnd: isize) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(HWND(hwnd as *mut _), &mut name) }.max(0)
+        as usize;
+    String::from_utf16_lossy(&name[..n])
+}
+
 /// Called once the pieces have been placed for a frame: when one of them changed, the live picture is made again from the
 /// last picture of the screen (no new one comes while the screen stands still), so no piece keeps showing the picture of
 /// where it was a moment ago. The redraw runs on its own thread, so the windows' own animations never wait for it.
@@ -652,6 +678,7 @@ fn glass_redraw() {
         let Shared { gpu, pieces } = s;
         let Some(gpu) = gpu.as_ref() else { continue };
         if let Err(e) = draw(gpu, pieces, None) {
+            diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);
         }
     }
@@ -747,6 +774,7 @@ pub fn source(c: &Compositor) -> Option<ICompositionSurface> {
         Ok(s) => {
             SURFACE.with(|x| *x.borrow_mut() = Some(s.clone()));
             crate::log!("glass bend: live picture started");
+            diag(format_args!("the live picture started"));
             Some(s)
         }
         Err(e) => {
@@ -1191,6 +1219,7 @@ fn on_frame() {
         WAKE_CV.notify_one();
     } else {
         if let Err(e) = draw(gpu, pieces, Some(&frame)) {
+            diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);
         }
         LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -1373,6 +1402,7 @@ static SEE_WIDGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// The menu bar's panels are open (true) or closed: the widgets come into the glass's picture of the screen, or leave it.
 pub fn see_widgets(on: bool) {
     if SEE_WIDGETS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        diag(format_args!("the widgets {} the glass's picture", if on { "come into" } else { "leave" }));
         REDO.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1410,6 +1440,7 @@ fn widget_affinity(exclude: bool) {
     unsafe {
         let mut h = FindWindowExW(None, None, class, windows::core::PCWSTR::null()).ok();
         while let Some(w) = h {
+            diag(format_args!("a desktop widget put {} screen copies", if exclude { "out of" } else { "into" }));
             let _ = SetWindowDisplayAffinity(w, if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
             h = FindWindowExW(None, Some(w), class, windows::core::PCWSTR::null()).ok();
         }
@@ -1497,7 +1528,10 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                     a
                 }
             };
-            let Some((wl, wt)) = at else { continue };
+            let Some((wl, wt)) = at else {
+                diag(format_args!("a piece of {} was left out (its window has no place)", win_kind(p.hwnd)));
+                continue;
+            };
             let key = map_key(&p.shape, p.style);
             // (while it resizes, the shape is kept for 45 ms before it is made again: only the size differs, and making it
             // is costly; the exact shape follows a moment after it settles)
@@ -1509,6 +1543,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             }
             if !recent && p.maps.as_ref().map_or(true, |m| m.key != key) {
                 p.maps = None;
+                diag(format_args!("a shape was made for {} (style {})", win_kind(p.hwnd), key[4] % 16));
                 match build_maps(dc, key) {
                     Ok(m) => p.maps = Some(m),
                     Err(e) => {
@@ -2053,6 +2088,7 @@ fn rim(k: f32) -> f32 {
 /// keep showing it: the same live picture, only its capture and its size are new. Before, the glass stayed broken until the
 /// app was restarted.
 pub fn display_changed() {
+    diag(format_args!("Windows said the screens changed (or the PC woke up)"));
     FAILED.with(|f| f.set(false));
     let t = DISPLAY_TIMER.with(|t| t.get());
     unsafe {
@@ -2239,6 +2275,7 @@ fn stop_capture() {
         drop(g);
         exclude_own(false);
         crate::log!("glass bend: live picture stopped");
+        diag(format_args!("the live picture stopped"));
     }
 }
 
@@ -2263,12 +2300,18 @@ fn exclude_own(on: bool) {
             }
         });
         if changed {
+            diag(format_args!(
+                "{} put {} screen copies",
+                win_kind(h.0 as isize),
+                if on { "out of" } else { "back into" }
+            ));
             let _ = SetWindowDisplayAffinity(h, if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
         } else if on {
             // already on the list, but if something put it back into captures (the launcher did, closing), it is
             // left out again
             let mut aff = 0u32;
             if GetWindowDisplayAffinity(h, &mut aff).is_ok() && aff == WDA_NONE.0 {
+                diag(format_args!("{} was back in screen copies: put out again", win_kind(h.0 as isize)));
                 let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
             }
         }

@@ -3754,6 +3754,10 @@ impl MenuBar {
             return;
         }
         let how = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        crate::glasscap::diag(format_args!(
+            "the menu bar put itself {} screen copies",
+            if on { "out of" } else { "back into" }
+        ));
         if unsafe { SetWindowDisplayAffinity(self.hwnd, how) }.is_ok() {
             self.excl = on;
         } else if on {

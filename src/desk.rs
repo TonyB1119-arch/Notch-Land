@@ -320,8 +320,6 @@ struct Wd {
     glide: Option<(f32, f32, f32, f32, std::time::Instant)>,
     /// The Glass clock settings this window was last drawn with (see `set_clock`).
     clock_gen: u32,
-    /// How light the screen is right around it (0 dark - 1 light): where it was, and when it was looked at.
-    light: Option<((i32, i32, i32, i32), std::time::Instant, f32)>,
 }
 
 pub struct Desk {
@@ -430,7 +428,6 @@ impl Desk {
                 beat: 0,
                 glide: None,
                 clock_gen: clock_gen_now(),
-                light: None,
             };
             w.place(x, y, px);
             unsafe {
@@ -812,25 +809,6 @@ impl Wd {
         }
     }
 
-    /// How light the screen is right around this widget (0 dark - 1 light): looked at when it shows, when it has moved
-    /// (not more than twice a second while it moves) and every 10 s.
-    fn light_k(&mut self) -> Option<f32> {
-        let mut wr = RECT::default();
-        unsafe { GetWindowRect(self.hwnd, &mut wr) }.ok()?;
-        let at = (wr.left, wr.top, wr.right, wr.bottom);
-        let fresh = match self.light {
-            Some((a, t, _)) => t.elapsed().as_millis() < 500 || (a == at && t.elapsed().as_secs() < 10),
-            None => false,
-        };
-        if !fresh {
-            if let Some(l) = crate::refract::around_luma(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top) {
-                let t = ((l - 0.22) / 0.40).clamp(0.0, 1.0);
-                self.light = Some((at, std::time::Instant::now(), t * t * (3.0 - 2.0 * t)));
-            }
-        }
-        self.light.map(|(_, _, k)| k)
-    }
-
     fn draw(&mut self, gfx: &Gfx) {
         if self.px.0 == 0 {
             return;
@@ -851,8 +829,8 @@ impl Wd {
         }
         // (the clear look: the card is live liquid glass, like the Control Center's)
         let clear = crate::menubar::clear_glass();
-        // (the clear look's tint and rim follow how light the screen is right around this widget)
-        let light = if clear { self.light_k() } else { None };
+        // (no screen copies: they make Windows redraw the screen without the glass)
+        let light: Option<f32> = None;
         {
             let sc = self.scale;
             let (dw, dh) = dims_for(&self.spec.id, self.spec.size);

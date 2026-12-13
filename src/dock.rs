@@ -1077,6 +1077,10 @@ impl Dock {
             return;
         }
         let how = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        crate::glasscap::diag(format_args!(
+            "the dock put itself {} screen copies",
+            if on { "out of" } else { "back into" }
+        ));
         match unsafe { SetWindowDisplayAffinity(self.hwnd, how) } {
             Ok(()) => self.excl = on,
             Err(e) => {
