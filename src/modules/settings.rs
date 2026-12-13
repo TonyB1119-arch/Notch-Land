@@ -409,6 +409,12 @@ fn tab_order(saved: &[String]) -> Vec<String> {
     out
 }
 
+/// How many rows of the old Dock page sit on `page` (with half a row of room under the last), so a tab made of them
+/// is always tall enough to show every one.
+fn dock_rows(page: u8) -> f32 {
+    DOCK_MAP.iter().filter(|e| e.0 == page).map(|e| e.1 as f32 + 1.5).fold(0.0, f32::max)
+}
+
 /// How many rows each tab holds (the page grows to fit, then scrolls once the window is full).
 fn tab_rows(tab: usize) -> f32 {
     match tab {
@@ -426,7 +432,7 @@ fn tab_rows(tab: usize) -> f32 {
         11 => 22.0,
         12 => 28.0,
         13 => 24.5,
-        14 => 5.5,
+        14 => dock_rows(2).max(5.5),
         15 => 5.5,
         _ => 25.0,
     }
