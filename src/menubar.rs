@@ -434,13 +434,30 @@ pub(crate) fn tahoe_glass() -> bool {
 
 /// The macOS 26 rim, as real glass: a fine line of light at the edge, brightest where it faces the light (the top left)
 /// and again on the far side, a soft glow inside it where the glass curves down, and only a breath of shadow outside.
-/// How bright the clear glass's rim is: the same on every piece, whatever is behind the Control Center.
-const RIM_LIGHT: f32 = 0.6;
+/// How bright the clear glass's rim is over a dark screen and over a light one (Apple's, as measured).
+const RIM_DARK: f32 = 0.6;
+const RIM_BRIGHT: f32 = 0.95;
 
+/// Apple's soft light just inside the top edge of its glass: about 8 px, fading down.
+fn top_glow(p: &Painter, r: Rect, rad: f32) {
+    if r.h < 16.0 {
+        return;
+    }
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+        let f = (8.0 / r.h).min(0.5);
+        p.fill_geometry_vgrad(
+            &g,
+            r.y,
+            r.bottom(),
+            &[(0.0, Color::white(0.045)), (f, Color::white(0.0)), (1.0, Color::white(0.0))],
+        );
+    }
+}
 fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
     // (the clear look: Apple's rim, as measured: no shadow outside, a fine line of light, stronger over a light screen)
     if clear_glass() {
-        p.glass_rim(r, rad, RIM_LIGHT, cc_light_dir(r));
+        p.glass_rim(r, rad, RIM_DARK + (RIM_BRIGHT - RIM_DARK) * glass_light(), cc_light_dir(r));
+        top_glow(p, r, rad);
         return;
     }
     for (d, a) in [(1.0f32, 0.05f32), (2.2, 0.025)] {
@@ -500,15 +517,34 @@ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
     skin(p, r, rad, false);
 }
 
-/// The clear glass's tint (see `skin`): the grey it is drawn toward, and how far (less grey over a dark screen than 542).
-const TINT_GREY: f32 = 0.33;
-const TINT_SHARE: f32 = 0.31;
+/// The grey the clear glass is drawn toward over a dark screen (Apple's, as measured: near-black comes out at 42 of 255).
+const TINT_DARK: f32 = 0.47;
 
+thread_local! {
+    /// How light the screen is behind the glass being drawn now, when a window knows its own (a desktop widget).
+    static LIGHT_HERE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// How light the screen is behind the glass being drawn (0 dark - 1 light): the window's own, else the Control
+/// Center's.
+fn glass_light() -> f32 {
+    LIGHT_HERE.with(|c| c.get()).unwrap_or_else(cc_light)
+}
+
+/// Draws with this window's own lightness behind it (None: the Control Center's).
+pub(crate) fn with_light<T>(k: Option<f32>, f: impl FnOnce() -> T) -> T {
+    let old = LIGHT_HERE.with(|c| c.replace(k));
+    let out = f();
+    LIGHT_HERE.with(|c| c.set(old));
+    out
+}
 fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
-    // (Apple's tint, as one blend for every screen: what is behind is drawn about a third of the way toward a soft grey,
-    // so a dark screen lifts a little and a light one darkens a little; each piece takes it from what is right behind
-    // it, not from what is behind the Control Center)
-    p.fill_rounded(r, rad, Color::rgba(TINT_GREY, TINT_GREY, TINT_GREY, TINT_SHARE));
+    let k = glass_light();
+    // (Apple's tint, as measured on its Control Center: what is behind is drawn toward a soft grey, a light one over a
+    // dark screen and a dark one over a light screen; over a near-black screen it comes out at 42 of 255, as Apple's)
+    let kk = k * k * k;
+    let g = TINT_DARK + (0.15 - TINT_DARK) * kk;
+    p.fill_rounded(r, rad, Color::rgba(g, g, g, 0.27 + (0.24 - 0.27) * kk));
     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
     if !crate::glasscap::running() {
         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
@@ -992,11 +1028,11 @@ fn draw_gal_ghost(p: &mut Painter, lay: &mut Lay, c: Ctl, x: f32, y: f32, batter
 /// The thin slider of macOS 26's Control Center: a slim track, filled with white up to the value, no knob (a little
 /// thicker while it is dragged).
 fn thin_slider(p: &mut Painter, track: Rect, v: f32, dragged: bool) {
-    let h = if dragged { 10.0 } else { 6.5 };
+    let h = if dragged { 9.0 } else { 4.0 };
     let t = Rect::new(track.x, track.cy() - h * 0.5, track.w, h);
-    p.fill_rounded(t, h * 0.5, Color::white(0.24));
+    p.fill_rounded(t, h * 0.5, Color::white(0.17));
     let fw = (t.w * v.clamp(0.0, 1.0)).max(h);
-    p.fill_rounded(Rect::new(t.x, t.y, fw, h), h * 0.5, Color::white(0.95));
+    p.fill_rounded(Rect::new(t.x, t.y, fw, h), h * 0.5, Color::white(1.0));
 }
 
 /// The kind of control the gallery shows (its side bar).
@@ -6090,8 +6126,8 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
             (white, Color::rgba(0.10, 0.10, 0.12, 1.0))
         }
     } else {
-        // (no circle behind it while off: the symbol sits right on the glass)
-        (Color::white(0.0), white)
+        // (off: a lighter glass circle behind the symbol, as Apple's Focus)
+        (Color::white(0.24), white)
     };
     match icon {
         // (the blue symbol keeps its blue, even in the monochrome look)
@@ -6104,6 +6140,9 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
             p.fill_circle(c.0, c.1, d * 0.5, fill);
             dark_glyph(p, c.0, c.1, d / 62.0, ink);
         }
+    }
+    if !on && clear_glass() {
+        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (-0.15, -0.99));
     }
 }
 
@@ -6186,8 +6225,9 @@ fn draw_ctl(
     edit: bool,
 ) {
     let white = Color::white(0.97);
-    let title = TextStyle::new(17.5, white).semibold();
-    let subst = TextStyle::new(14.5, Color::white(if cc26() { 0.78 } else { 0.55 })).medium();
+    // (Apple's sizes, as measured on its Control Center)
+    let title = TextStyle::new(14.5, white).semibold();
+    let subst = TextStyle::new(12.5, Color::white(if cc26() { 0.78 } else { 0.55 })).medium();
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
     // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
@@ -6271,7 +6311,7 @@ fn draw_ctl(
     match c {
         Ctl::Display | Ctl::Sound => {
             let (name, v, small, big, left, right, h) = if c == Ctl::Display {
-                ("Display", brightness, Icon::Brightness, Icon::Brightness, 44.0f32, 51.5f32, Hit::Display)
+                ("Display", brightness, Icon::Brightness, Icon::Brightness, 44.0f32, 47.5f32, Hit::Display)
             } else {
                 ("Sound", volume, Icon::Mute, Icon::Volume, 44.0, 92.5, Hit::Sound)
             };
@@ -6279,8 +6319,8 @@ fn draw_ctl(
             if sz == Sz::L {
                 ios_slider(p, lay, r, rad, v, c == Ctl::Sound, h, edit);
             } else if sz == Sz::M {
-                p.text(name, Rect::new(r.x + 19.0, r.y + 4.0, 200.0, 30.0), &title);
-                let track = Rect::new(r.x + left, r.y + 45.0, r.w - left - right, 8.0);
+                p.text(name, Rect::new(r.x + 19.0, r.y + 7.5, 200.0, 30.0), &title);
+                let track = Rect::new(r.x + left, r.y + 47.0, r.w - left - right, 8.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = crate::modules::widgets::GLASS_GREY;
                 crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
@@ -6302,6 +6342,10 @@ fn draw_ctl(
                 p.icon(big, Rect::centered(track.right() + 22.0, track.cy(), 22.0, 22.0), Color::white(0.8));
                 if c == Ctl::Sound {
                     let out = Rect::centered(r.right() - 29.0, r.y + 52.0, 35.0, 35.0);
+                    if clear_glass() {
+                        p.fill_circle(out.cx(), out.cy(), 17.5, Color::white(0.24));
+                        p.glass_rim(out, 17.5, RIM_DARK, (-0.15, -0.99));
+                    }
                     p.icon(Icon::Headphones, out.center_square(20.0), white);
                 }
                 if !edit {
@@ -6413,17 +6457,17 @@ fn draw_ctl(
                     }
                 }
                 Sz::M => {
-                    let cc = (r.x + 13.0 + 26.25, r.cy());
-                    ctl_circle(p, cc, 52.5, on, icon, blue_ink);
-                    let tw = r.w - 80.0;
+                    let cc = (r.x + 17.0 + 22.0, r.cy());
+                    ctl_circle(p, cc, 44.0, on, icon, blue_ink);
+                    let tw = r.w - 75.5;
                     if subtitle.is_empty() {
-                        p.text(name, Rect::new(r.x + 74.0, r.y, tw, r.h), &title);
+                        p.text(name, Rect::new(r.x + 69.5, r.y, tw, r.h), &title);
                     } else {
-                        p.text(name, Rect::new(r.x + 74.0, r.cy() - 25.0, tw, 30.0), &title);
-                        p.text(&subtitle, Rect::new(r.x + 74.0, r.cy() - 4.0, tw, 30.0), &subst);
+                        p.text(name, Rect::new(r.x + 69.5, r.cy() - 25.0, tw, 30.0), &title);
+                        p.text(&subtitle, Rect::new(r.x + 69.5, r.cy() - 4.0, tw, 30.0), &subst);
                     }
                     if let (false, Some(h)) = (edit, own) {
-                        lay.hits.push((Rect::centered(cc.0, cc.1, 52.5, 52.5), h));
+                        lay.hits.push((Rect::centered(cc.0, cc.1, 44.0, 44.0), h));
                     }
                 }
                 Sz::L => {

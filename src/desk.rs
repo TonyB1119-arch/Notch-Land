@@ -320,6 +320,8 @@ struct Wd {
     glide: Option<(f32, f32, f32, f32, std::time::Instant)>,
     /// The Glass clock settings this window was last drawn with (see `set_clock`).
     clock_gen: u32,
+    /// How light the screen is right around it (0 dark - 1 light): where it was, and when it was looked at.
+    light: Option<((i32, i32, i32, i32), std::time::Instant, f32)>,
 }
 
 pub struct Desk {
@@ -428,6 +430,7 @@ impl Desk {
                 beat: 0,
                 glide: None,
                 clock_gen: clock_gen_now(),
+                light: None,
             };
             w.place(x, y, px);
             unsafe {
@@ -809,6 +812,25 @@ impl Wd {
         }
     }
 
+    /// How light the screen is right around this widget (0 dark - 1 light): looked at when it shows, when it has moved
+    /// (not more than twice a second while it moves) and every 10 s.
+    fn light_k(&mut self) -> Option<f32> {
+        let mut wr = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut wr) }.ok()?;
+        let at = (wr.left, wr.top, wr.right, wr.bottom);
+        let fresh = match self.light {
+            Some((a, t, _)) => t.elapsed().as_millis() < 500 || (a == at && t.elapsed().as_secs() < 10),
+            None => false,
+        };
+        if !fresh {
+            if let Some(l) = crate::refract::around_luma(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top) {
+                let t = ((l - 0.22) / 0.40).clamp(0.0, 1.0);
+                self.light = Some((at, std::time::Instant::now(), t * t * (3.0 - 2.0 * t)));
+            }
+        }
+        self.light.map(|(_, _, k)| k)
+    }
+
     fn draw(&mut self, gfx: &Gfx) {
         if self.px.0 == 0 {
             return;
@@ -829,6 +851,8 @@ impl Wd {
         }
         // (the clear look: the card is live liquid glass, like the Control Center's)
         let clear = crate::menubar::clear_glass();
+        // (the clear look's tint and rim follow how light the screen is right around this widget)
+        let light = if clear { self.light_k() } else { None };
         {
             let sc = self.scale;
             let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
@@ -860,7 +884,7 @@ impl Wd {
                 clock_veil(&mut p, r.inset(1.0), corner, clear);
             }
             if clear {
-                crate::menubar::glass_skin(&p, r.inset(1.0), corner);
+                crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
             } else {
                 match blur.as_ref() {
                     // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
@@ -1404,21 +1428,10 @@ fn wa(a: f32) -> Color {
 /// `w` is the weight (400 regular, 600 semibold).
 #[allow(clippy::too_many_arguments)]
 fn tl(p: &mut Painter, s: &str, x: f32, cy: f32, size: f32, a: f32, w: u16, al: u8) {
-    tlc(p, s, x, cy, size, wa(a), w, al);
-}
-
-/// Apple's red (the calendar's day name and today).
-fn apple_red() -> Color {
-    Color::rgba(1.0, 0.27, 0.23, 1.0)
-}
-
-/// `tl` in a colour of its own.
-#[allow(clippy::too_many_arguments)]
-fn tlc(p: &mut Painter, s: &str, x: f32, cy: f32, size: f32, col: Color, w: u16, al: u8) {
     let bw = 420.0;
     // (a line's box is centred on the whole line; capitals sit a little above that)
     let y = cy + size * 0.09 - size;
-    let mut st = TextStyle::new(size, col).weight(w);
+    let mut st = TextStyle::new(size, wa(a)).weight(w);
     let r = match al {
         1 => {
             st = st.center();
@@ -1750,7 +1763,7 @@ fn weather(p: &mut Painter, size: u8, r: Rect) {
 
 /// Up next: the day and the date, then what is on tomorrow.
 fn up_next(p: &mut Painter, t: &Tm, x: f32, y: f32) {
-    tlc(p, &DAYS[t.dow as usize].to_uppercase(), x + 17.0, y + 25.6, 10.8, apple_red(), 600, 0);
+    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 17.0, y + 25.6, 10.8, 1.0, 600, 0);
     tl(p, &t.d.to_string(), x + 15.8, y + 50.8, 34.0, 1.0, 400, 0);
     tl(p, "TOMORROW", x + 17.0, y + 83.0, 10.8, 0.55, 600, 0);
     tl(p, "No events", x + 17.0, y + 107.0, 12.5, 0.55, 500, 0);
@@ -1771,7 +1784,7 @@ fn calendar(p: &mut Painter, size: u8, r: Rect) {
 /// Today from this hour on, and tomorrow from 9 to 4, with a line at the time now.
 fn day_view(p: &mut Painter, t: &Tm, r: Rect) {
     let (x, y) = (r.x, r.y);
-    tlc(p, &DAYS[t.dow as usize].to_uppercase(), x + 16.8, y + 22.8, 10.3, apple_red(), 600, 0);
+    tl(p, &DAYS[t.dow as usize].to_uppercase(), x + 16.8, y + 22.8, 10.3, 1.0, 600, 0);
     tl(p, &t.d.to_string(), x + 15.6, y + 47.1, 34.3, 1.0, 400, 0);
     tl(p, "TOMORROW", x + 186.2, y + 22.8, 10.3, 0.6, 600, 0);
     for i in 0..5 {
@@ -1780,8 +1793,8 @@ fn day_view(p: &mut Painter, t: &Tm, r: Rect) {
         p.fill_rect(Rect::new(x + 31.8, ly - 0.5, 131.0, 1.0), wa(0.12));
     }
     let ny = y + 83.6 + t.mi as f32 / 60.0 * 56.4;
-    p.line(x + 19.3, ny, x + 162.8, ny, 1.9, apple_red());
-    p.fill_circle(x + 19.3, ny, 2.6, apple_red());
+    p.line(x + 19.3, ny, x + 162.8, ny, 1.9, wa(0.92));
+    p.fill_circle(x + 19.3, ny, 2.6, wa(1.0));
     for i in 0..8 {
         let ly = y + 47.4 + i as f32 * 37.4;
         tl(p, &clock12(9 + i).to_string(), x + 182.5, ly, 10.5, 0.55, 600, 2);
@@ -1806,9 +1819,9 @@ fn month_grid(p: &mut Painter, area: Rect, t: &Tm, font: f32) {
         let today = d == t.d;
         if today {
             let s = ch.min(cw) * 0.96;
-            p.fill_circle(cx, cy, s * 0.5, apple_red());
+            p.fill_rounded(Rect::centered(cx, cy, s, s), s * 0.2, wa(0.92));
         }
-        let st = TextStyle::new(font, wa(1.0)).weight(600).center();
+        let st = TextStyle::new(font, if today { Color::black(0.85) } else { wa(1.0) }).weight(600).center();
         p.text(&d.to_string(), Rect::centered(cx, cy + font * 0.09, cw, font * 2.0), &st);
     }
 }
@@ -1826,7 +1839,7 @@ fn month(p: &mut Painter, size: u8, r: Rect) {
     let m0 = t.y * 12 + (t.mo - 1) + MONTH_OFF.load(Ordering::Relaxed);
     let (yy, mm) = (m0.div_euclid(12), m0.rem_euclid(12) + 1);
     if size == 1 {
-        tlc(p, &DAYS[t.dow as usize].to_uppercase(), r.x + 17.0, r.y + 25.6, 10.8, apple_red(), 600, 0);
+        tl(p, &DAYS[t.dow as usize].to_uppercase(), r.x + 17.0, r.y + 25.6, 10.8, 1.0, 600, 0);
         tl(p, &t.d.to_string(), r.x + 15.8, r.y + 50.8, 34.0, 1.0, 400, 0);
         tl(p, &format!("{} {}", MONTHS[(t.mo - 1) as usize], t.y), r.x + 17.0, r.bottom() - 22.0, 12.5, 0.55, 500, 0);
     }
@@ -1866,10 +1879,10 @@ fn month(p: &mut Painter, size: u8, r: Rect) {
         };
         if inside && this_month && d == t.d {
             p.fill_rounded(Rect::new(x + 10.6 * k, cy - 9.3 * k, 135.9 * k, 18.6 * k), 3.0 * k, wa(0.14));
-            p.fill_circle(cx, cy, 9.3 * k, apple_red());
+            p.fill_rounded(Rect::centered(cx, cy, 18.6 * k, 18.6 * k), 3.7 * k, wa(0.92));
         }
         let today = inside && this_month && d == t.d;
-        let st = TextStyle::new(11.5 * k, if today { wa(1.0) } else { wa(if inside { 1.0 } else { 0.45 }) })
+        let st = TextStyle::new(11.5 * k, if today { Color::black(0.85) } else { wa(if inside { 1.0 } else { 0.45 }) })
             .weight(600)
             .center();
         p.text(&num.to_string(), Rect::centered(cx, cy + 11.5 * k * 0.09, 19.0 * k, 24.0 * k), &st);
@@ -1906,8 +1919,6 @@ fn face(p: &mut Painter, f: Rect, t: &Tm) {
         let a = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
         let (dx, dy) = (a.cos(), a.sin());
         let stub = 7.0 * k;
-        // (a soft shadow under it, as on Apple's face)
-        p.line(cx, cy + k, cx + dx * len * k, cy + dy * len * k + k, (w + 1.0) * k, Color::black(0.12));
         p.line(cx, cy, cx + dx * stub, cy + dy * stub, 1.8 * k, wa(1.0));
         p.line(cx + dx * stub, cy + dy * stub, cx + dx * len * k, cy + dy * len * k, w * k, wa(1.0));
     };
@@ -1915,13 +1926,7 @@ fn face(p: &mut Painter, f: Rect, t: &Tm) {
     hand(p, ((hh % 12.0) + mi / 60.0) / 12.0, 41.7, 4.4);
     hand(p, (mi + s / 60.0) / 60.0, 72.0, 4.0);
     p.fill_circle(cx, cy, 4.3 * k, wa(1.0));
-    // (Apple's orange second hand: thin, with a short tail past the middle, and its own small cap)
-    let a = s / 60.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-    let (dx, dy) = (a.cos(), a.sin());
-    let orange = Color::rgba(1.0, 0.62, 0.04, 1.0);
-    p.line(cx - dx * 12.0 * k, cy - dy * 12.0 * k, cx + dx * 70.0 * k, cy + dy * 70.0 * k, 1.3 * k, orange);
-    p.fill_circle(cx, cy, 2.6 * k, orange);
-    p.fill_circle(cx, cy, 1.0 * k, Color::black(0.45));
+    p.fill_circle(cx, cy, 1.5 * k, Color::black(0.45));
 }
 
 fn clock(p: &mut Painter, size: u8, r: Rect) {
@@ -2366,15 +2371,14 @@ fn siri_icon(p: &mut Painter, g: u8, cx: f32, cy: f32, s: f32) {
     }
 }
 
-/// A button on the glass, like Apple's: clear, so what is behind still shows, only a faint lift, and Apple's fine rim of
-/// light (bright where it faces the light and on the far side) instead of a milky fill.
+/// A button on the glass: Apple's glass circle, as measured (a light fill, as 542's, and Apple's fine rim of light).
 fn glass_button(p: &mut Painter, z: Rect, rad: f32) {
     if (z.w - z.h).abs() < 0.5 {
-        p.fill_circle(z.cx(), z.cy(), z.w * 0.5, wa(0.10));
+        p.fill_circle(z.cx(), z.cy(), z.w * 0.5, wa(0.24));
     } else {
-        p.fill_rounded(z, rad, wa(0.10));
+        p.fill_rounded(z, rad, wa(0.24));
     }
-    p.glass_rim(z, rad, 0.8, (-0.15, -0.99));
+    p.glass_rim(z, rad, 0.6, (-0.15, -0.99));
 }
 
 fn siri(p: &mut Painter, size: u8, r: Rect) {

@@ -1189,6 +1189,40 @@ pub fn live_blur(cards: &[(i32, i32, i32, i32, f32)], scale: f32, prev: &mut u64
     Some(Rim { x0: gx0, y0: gy0, w: lw, h: lh, step: D, px })
 }
 
+/// How bright the screen is just around a rectangle (screen pixels; 0 black - 1 white): four thin strips just
+/// outside its edges, each copied already shrunk to a few pixels, so the window's own glass is never looked at.
+/// None when none of them is on the screen.
+pub fn around_luma(x: i32, y: i32, w: i32, h: i32) -> Option<f32> {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (gap, t) = (6, 8);
+    let strips = [
+        (x, y - gap - t, w, t, 8, 2),
+        (x, y + h + gap, w, t, 8, 2),
+        (x - gap - t, y, t, h, 2, 8),
+        (x + w + gap, y, t, h, 2, 8),
+    ];
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for (sx, sy, sw, sh, lw, lh) in strips {
+        if sx < vx || sy < vy || sx + sw > vx + vw || sy + sh > vy + vh {
+            continue;
+        }
+        if let Some(px) = grab_small(sx, sy, sw, sh, lw, lh) {
+            for c in px.chunks_exact(4) {
+                sum += (0.0722 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.2126 * c[2] as f32) / 255.0;
+                n += 1;
+            }
+        }
+    }
+    (n > 0).then(|| sum / n as f32)
+}
+
 /// A piece of the screen at (`x`, `y`), `w` x `h`, copied already shrunk to `lw` x `lh` (the system averages the
 /// pixels while it copies, so little is left to do afterwards). Blue, green, red and a spare byte for each pixel.
 fn grab_small(x: i32, y: i32, w: i32, h: i32, lw: i32, lh: i32) -> Option<Vec<u8>> {
