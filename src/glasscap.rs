@@ -1125,6 +1125,7 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 out_at: Cell::new(None),
             })
         });
+        redraw_all();
         let began = (|| -> Result<()> {
             pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(|_, _| {
                 on_frame();
@@ -1192,6 +1193,8 @@ fn on_frame() {
     let Shared { gpu, pieces } = s;
     let Some(gpu) = gpu.as_ref() else { return };
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
+    // (which parts of the screen changed, for the next drawing)
+    note_seen(&frame);
     // (nothing new behind the glass: it stays as it is; the picture is kept for the next redraw)
     if !changed && nothing_behind(&frame) {
         keep_frame(gpu, &frame);
@@ -1463,7 +1466,150 @@ fn keep_frame(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
     }
 }
 
+/// What changed on the screen since the glass was last drawn (full pixels of the picture: left, top, right, bottom), from
+/// Windows' own report with each new picture; `None` when it is not known (then all the glass is drawn again).
+static SEEN: Mutex<Option<Vec<[f32; 4]>>> = Mutex::new(None);
+/// All the glass is drawn again next time (it started, the screen changed size, or a picture failed).
+static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
+struct Drawn {
+    /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8])>,
+    /// the settings that change every piece
+    looks: [u32; 5],
+    /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
+    back: Option<Vec<[f32; 4]>>,
+    /// where the picture on the screen differs from the newest one (empty: it is on the screen)
+    front: Option<Vec<[f32; 4]>>,
+}
+static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
+
+/// All the glass is drawn again next time.
+fn redraw_all() {
+    NEED_FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Notes which parts of the screen a new picture changed (kept until the glass is next drawn).
+fn note_seen(frame: &Direct3D11CaptureFrame) {
+    let got = (|| -> Option<Vec<[f32; 4]>> {
+        if !DIRTY_OK.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let list = frame.DirtyRegions().ok()?;
+        let n = list.Size().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut v = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let d = list.GetAt(i).ok()?;
+            v.push([d.X as f32, d.Y as f32, (d.X + d.Width) as f32, (d.Y + d.Height) as f32]);
+        }
+        Some(v)
+    })();
+    let mut s = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    match (s.as_mut(), got) {
+        (Some(all), Some(v)) => {
+            all.extend(v);
+            // (many small changes: one rectangle round them all)
+            if all.len() > 48 {
+                let b = all.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, r| join(&a, r));
+                all.clear();
+                all.push(b);
+            }
+        }
+        _ => *s = None,
+    }
+}
+
+/// Two rectangles (left, top, right, bottom) overlap.
+fn meets(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// The rectangle round two rectangles.
+fn join(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// Rectangles out to whole pixels (and a pixel more all round), inside `whole`, the ones that overlap joined.
+fn tidy(v: Vec<[f32; 4]>, whole: &[f32; 4]) -> Vec<[f32; 4]> {
+    let v: Vec<[f32; 4]> = v
+        .into_iter()
+        .map(|r| {
+            [
+                (r[0] - 1.0).floor().max(whole[0]),
+                (r[1] - 1.0).floor().max(whole[1]),
+                (r[2] + 1.0).ceil().min(whole[2]),
+                (r[3] + 1.0).ceil().min(whole[3]),
+            ]
+        })
+        .filter(|r| r[2] > r[0] && r[3] > r[1])
+        .collect();
+    merged(v)
+}
+
+/// Rectangles that overlap joined, so each part is drawn once.
+fn merged(mut v: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    let mut i = 0;
+    while i < v.len() {
+        let mut grew = false;
+        let mut j = i + 1;
+        while j < v.len() {
+            if meets(&v[i], &v[j]) {
+                let b = v.swap_remove(j);
+                v[i] = join(&v[i], &b);
+                grew = true;
+            } else {
+                j += 1;
+            }
+        }
+        i = if grew { 0 } else { i + 1 };
+    }
+    v
+}
+
+/// Both sets of parts (`None`: everything).
+fn both(a: &Option<Vec<[f32; 4]>>, b: &Option<Vec<[f32; 4]>>) -> Option<Vec<[f32; 4]>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(merged(a.iter().chain(b.iter()).copied().collect())),
+        _ => None,
+    }
+}
+
+/// One piece of glass as it is drawn this time.
+struct Geo {
+    pk: (usize, usize),
+    /// the part of the screen its picture covers (full pixels), and that part kept inside the screen
+    s0: (f32, f32, f32, f32),
+    s1: (f32, f32, f32, f32),
+    from: D2D_RECT_F,
+    to: D2D_RECT_F,
+    /// where it is drawn (small pixels: left, top, right, bottom)
+    at: [f32; 4],
+    crop: usize,
+    nums: [f32; 8],
+    hwnd: isize,
+}
+
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
+    let r = draw_in(gpu, pieces, frame);
+    // (a picture that failed: all the glass is drawn again next time)
+    if r.is_err() {
+        redraw_all();
+    }
+    r
+}
+
+/// Draws the glass. Only the pieces with something new behind them (or that moved, changed or came) are worked out again;
+/// the rest of the live picture is left as it was, so a video behind the dock no longer redraws the menu bar, the widgets and
+/// the Control Center with it.
+fn draw_in(
+    gpu: &Gpu,
+    pieces: &mut HashMap<(usize, usize), Piece>,
+    frame: Option<&Direct3D11CaptureFrame>,
+) -> Result<()> {
     // (Ctrl+Alt+G is taking a picture: the glass holds still)
     if SHOT_PAUSE.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
@@ -1485,6 +1631,9 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             }
         }
         let Some((_, src)) = kept.as_ref() else { return Ok(()) };
+        // what changed on the screen since the glass was last drawn (a picture that comes in later counts for the next time)
+        let seen = std::mem::replace(&mut *SEEN.lock().unwrap_or_else(|p| p.into_inner()), Some(Vec::new()));
+        let mut full = NEED_FULL.swap(false, std::sync::atomic::Ordering::Relaxed) || seen.is_none();
         // the menu bar's panels open: a picture without the widgets first (for their own glass), then they come in
         let want = SEE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed);
         if want && !gpu.widgets_in.get() {
@@ -1495,30 +1644,37 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                     widget_affinity(false);
                     gpu.widgets_in.set(true);
                     gpu.out_at.set(None);
+                    full = true;
                 }
             }
         } else if !want && gpu.widgets_in.get() {
             widget_affinity(true);
             gpu.widgets_in.set(false);
             gpu.out_at.set(Some(Instant::now()));
+            full = true;
         }
         if !gpu.widgets_in.get() && gpu.out_at.get().is_some_and(|t| t.elapsed().as_millis() > 400) {
             *gpu.still.borrow_mut() = None;
             gpu.out_at.set(None);
+            full = true;
         }
         let still: Option<ID2D1Bitmap1> = gpu.still.borrow().clone();
-        let full = src.GetPixelSize();
-        let (fw, fh) = (full.width as f32, full.height as f32);
+        let size = src.GetPixelSize();
+        let (fw, fh) = (size.width as f32, size.height as f32);
         // the biggest piece of the looked-at window: the part of the screen it covers
         let probe_hwnd = PROBE_HWND.load(std::sync::atomic::Ordering::Relaxed);
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
-        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 8])> = Vec::with_capacity(pieces.len());
-        let mut began = false;
-        // (where each piece looks, for the next picture's check; and one edge brush per picture, not one per piece)
+        // (where each piece looks, for the next picture's check)
         let mut areas: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pieces.len());
-        let mut edge: Option<(usize, ID2D1BitmapBrush1)> = None;
+        let mut geo: Vec<Geo> = Vec::with_capacity(pieces.len());
+        let looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tint = (
+            f32::from_bits(TINT_HUE.load(std::sync::atomic::Ordering::Relaxed)),
+            f32::from_bits(TINT_K.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        // first where every piece is (and its shape, made when it changed)
         for (pk, p) in pieces.iter_mut() {
             let at = match wins.iter().find(|w| w.0 == p.hwnd) {
                 Some(w) => w.1,
@@ -1528,10 +1684,8 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                     a
                 }
             };
-            let Some((wl, wt)) = at else {
-                diag(format_args!("a piece of {} was left out (its window has no place)", win_kind(p.hwnd)));
-                continue;
-            };
+            // (its window is hidden: left out)
+            let Some((wl, wt)) = at else { continue };
             let key = map_key(&p.shape, p.style);
             // (while it resizes, the shape is kept for 45 ms before it is made again: only the size differs, and making it
             // is costly; the exact shape follows a moment after it settles)
@@ -1544,17 +1698,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             if !recent && p.maps.as_ref().map_or(true, |m| m.key != key) {
                 p.maps = None;
                 diag(format_args!("a shape was made for {} (style {})", win_kind(p.hwnd), key[4] % 16));
-                match build_maps(dc, key) {
-                    Ok(m) => p.maps = Some(m),
-                    Err(e) => {
-                        // a pass that has begun is closed first, so the next frame can draw
-                        if began {
-                            let _ = dc.EndDraw(None, None);
-                            dc.SetTarget(None);
-                        }
-                        return Err(e);
-                    }
-                }
+                p.maps = Some(build_maps(dc, key)?);
             }
             let Some(m) = p.maps.as_ref() else { continue };
             // the maps' corner in the small picture, centred on the piece
@@ -1575,21 +1719,119 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                 right: (s1.2 - s0.0) / DOWN,
                 bottom: (s1.3 - s0.1) / DOWN,
             };
-            // everything in one drawing pass (the target can change while drawing): one hand-over to the
-            // graphics card per frame instead of one per piece
-            if !began {
-                dc.BeginDraw();
-                began = true;
+            let frost = f32::from(u8::from(frost_on(p.style)));
+            // (a piece with a look of its own: its tint and saturation; else the settings')
+            let (t_hue, t_k, t_sat) = match looks.iter().find(|e| e.0 == p.hwnd) {
+                Some(e) => (e.1[0], e.1[1], e.1[2]),
+                None => (tint.0, tint.1, m.sat),
+            };
+            if p.hwnd == probe_hwnd {
+                let area = (s1.2 - s1.0) * (s1.3 - s1.1);
+                if probe_from.map_or(true, |f| area > f.0) {
+                    probe_from = Some((area, from));
+                }
             }
+            geo.push(Geo {
+                pk: *pk,
+                s0,
+                s1,
+                from,
+                to,
+                at: [x, y, x + m.size.0, y + m.size.1],
+                crop: m.crop.as_raw() as usize,
+                nums: [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
+                hwnd: p.hwnd,
+            });
+        }
+        *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
+        let mut drawn = DRAWN.lock().unwrap_or_else(|p| p.into_inner());
+        if geo.is_empty() {
+            // (no glass shows: all of it is drawn again when some comes back)
+            *drawn = None;
+            redraw_all();
+            return Ok(());
+        }
+        geo.sort_by_key(|g| g.pk);
+        // (the macOS 26 look keeps its three bends, the rainbow, in lighter mode too)
+        // (the power saver: one bend; the macOS 26 rim draws its rainbow itself)
+        let lite = LITE.load(std::sync::atomic::Ordering::Relaxed)
+            && !(TAHOE.load(std::sync::atomic::Ordering::Relaxed) && crate::pacer::full_power());
+        let one_on = ONE_PASS.load(std::sync::atomic::Ordering::Relaxed) && gpu.one.is_some();
+        let set = [
+            blur_k().to_bits(),
+            split().to_bits(),
+            u32::from(lite),
+            u32::from(one_on),
+            u32::from(MATERIALIZE.load(std::sync::atomic::Ordering::Relaxed)),
+        ];
+        let last = drawn.take();
+        let full = full || last.as_ref().map_or(true, |l| l.looks != set);
+        let tsize = gpu.target.GetPixelSize();
+        let whole = [0.0, 0.0, tsize.width as f32, tsize.height as f32];
+        // which pieces are worked out again, and the parts of the live picture that change
+        let mut hit = vec![full; geo.len()];
+        let mut change: Vec<[f32; 4]> = Vec::new();
+        if let (false, Some(l)) = (full, last.as_ref()) {
+            let seen = seen.as_deref().unwrap_or(&[]);
+            for (i, g) in geo.iter().enumerate() {
+                let before = l.pieces.iter().find(|e| e.0 == g.pk);
+                let same = before.is_some_and(|e| e.1 == g.at && e.2 == g.crop && e.3 == g.nums);
+                // (a few pixels to spare all round)
+                let behind = seen
+                    .iter()
+                    .any(|d| d[0] - 4.0 < g.s1.2 && d[2] + 4.0 > g.s1.0 && d[1] - 4.0 < g.s1.3 && d[3] + 4.0 > g.s1.1);
+                if !same || behind {
+                    hit[i] = true;
+                    change.push(g.at);
+                    // (it moved: where it was is drawn again too)
+                    if let Some(e) = before.filter(|e| e.1 != g.at) {
+                        change.push(e.1);
+                    }
+                }
+            }
+            // (glass that went away: its place is cleared)
+            for e in &l.pieces {
+                if !geo.iter().any(|g| g.pk == e.0) {
+                    change.push(e.1);
+                }
+            }
+        }
+        // what changes (`None`: everything), and from that what is drawn into the buffer and what is shown again
+        let change = if full { None } else { Some(tidy(change, &whole)) };
+        let (back, front) = match &last {
+            Some(l) if !full => (l.back.clone(), l.front.clone()),
+            _ => (None, None),
+        };
+        let paint = change.as_ref().map_or(true, |c| !c.is_empty());
+        let show = paint || front.as_ref().map_or(true, |f| !f.is_empty());
+        // twice a second: the screen behind the looked-at glass, shrunk to 4 x 4 (read after this frame)
+        let due = PROBE_AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
+        // nothing changed behind or in the glass: the live picture stays exactly as it is
+        if !show && !(due && probe_from.is_some()) {
+            *drawn = last;
+            return Ok(());
+        }
+        // (the buffer still shows an older picture where `back` says: those parts are drawn too)
+        let area = both(&change, &back);
+        let dirty = both(&change, &front);
+        // (only shown again, the picture is already drawn: no drawing pass at all)
+        let begin = paint || (due && probe_from.is_some());
+        if begin {
+            dc.BeginDraw();
+        }
+        // the pictures under the pieces that changed (one edge brush per picture, not one per piece)
+        let mut edge: Option<(usize, ID2D1BitmapBrush1)> = None;
+        for (g, _) in geo.iter().zip(hit.iter()).filter(|(_, h)| **h) {
+            let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { continue };
             // (a widget's own glass looks at the picture without the widgets)
             let src: &ID2D1Bitmap1 = match &still {
-                Some(s) if is_widget(p.hwnd) => s,
+                Some(s) if is_widget(g.hwnd) => s,
                 _ => src,
             };
             dc.SetTarget(&m.crop);
             dc.Clear(Some(&CLEAR));
             // (past the screen's edge the edge's own pixels carry on: nothing empty is bent in or frosted)
-            if s1 != s0 {
+            if g.s1 != g.s0 {
                 let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
                     extendModeX: D2D1_EXTEND_MODE_CLAMP,
                     extendModeY: D2D1_EXTEND_MODE_CLAMP,
@@ -1605,44 +1847,17 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                         M12: 0.0,
                         M21: 0.0,
                         M22: 1.0 / DOWN,
-                        M31: -s0.0 / DOWN,
-                        M32: -s0.1 / DOWN,
+                        M31: -g.s0.0 / DOWN,
+                        M32: -g.s0.1 / DOWN,
                     });
                     dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: m.size.0, bottom: m.size.1 }, &brush);
                 }
             }
-            dc.DrawBitmap(src, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&from), None);
-            let frost = f32::from(u8::from(frost_on(p.style)));
-            // (a piece with a look of its own: its tint and saturation; else the settings')
-            let own = LOOKS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == p.hwnd).map(|e| e.1);
-            let (t_hue, t_k, t_sat) = match own {
-                Some(l) => (l[0], l[1], l[2]),
-                None => (
-                    f32::from_bits(TINT_HUE.load(std::sync::atomic::Ordering::Relaxed)),
-                    f32::from_bits(TINT_K.load(std::sync::atomic::Ordering::Relaxed)),
-                    m.sat,
-                ),
-            };
-            jobs.push((
-                *pk,
-                Vector2 { X: x, Y: y },
-                m.crop.as_raw() as usize,
-                [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
-            ));
-            if p.hwnd == probe_hwnd {
-                let area = (s1.2 - s1.0) * (s1.3 - s1.1);
-                if probe_from.map_or(true, |f| area > f.0) {
-                    probe_from = Some((area, from));
-                }
-            }
+            // (exactly half the size: each small pixel the average of four, as good as the costly filter once it is blurred)
+            dc.DrawBitmap(src, Some(&g.to), 1.0, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, Some(&g.from), None);
         }
-        if !began {
-            return Ok(());
-        }
-        // twice a second: the screen behind the looked-at glass, shrunk to 4 x 4 (read after this frame)
-        let due = PROBE_AT.with(|t| t.get().map_or(true, |a| a.elapsed().as_millis() >= 500));
         let probed = match probe_from {
-            Some((_, from)) if due => probe_target(dc).inspect(|small| {
+            Some((_, from)) if due && begin => probe_target(dc).inspect(|small| {
                 dc.SetTarget(small);
                 dc.Clear(Some(&CLEAR));
                 let to = D2D_RECT_F { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 };
@@ -1650,69 +1865,125 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             }),
             _ => None,
         };
-        dc.SetTarget(&gpu.target);
-        dc.Clear(Some(&CLEAR));
-        jobs.sort_by_key(|j| j.0);
-        // (the macOS 26 look keeps its three bends, the rainbow, in lighter mode too)
-        // (the power saver: one bend; the macOS 26 rim draws its rainbow itself)
-        let lite = LITE.load(std::sync::atomic::Ordering::Relaxed)
-            && !(TAHOE.load(std::sync::atomic::Ordering::Relaxed) && crate::pacer::full_power());
-        if gpu.lite.get() != lite {
-            gpu.frosted.SetInput(0, if lite { &gpu.bend0_img } else { &gpu.sum_img }, true);
-            gpu.fscale.SetInput(0, if lite { &gpu.frost_lo } else { &gpu.frost_hi }, true);
-            gpu.lite.set(lite);
-        }
-        let single = jobs.len() == 1;
-        for (_, at, id, nums) in &jobs {
-            let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = *nums;
-            let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
-            let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
-            // (the light blur under a fading piece is never stronger than the piece's own)
-            let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
-            let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat, m_hue, m_k));
-            let mk = mat_factor(m_op);
-            for (ch, b) in gpu.bends.iter().enumerate() {
-                // (lighter mode: the one bend takes the middle colour's strength)
-                let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
-                let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * m_rainbow * k));
+        if paint {
+            dc.SetTarget(&gpu.target);
+            if gpu.lite.get() != lite {
+                gpu.frosted.SetInput(0, if lite { &gpu.bend0_img } else { &gpu.sum_img }, true);
+                gpu.fscale.SetInput(0, if lite { &gpu.frost_lo } else { &gpu.frost_hi }, true);
+                gpu.lite.set(lite);
             }
-            // (the one-pass shader: the same three bends, or the one)
-            let one = gpu.one.as_ref().filter(|_| ONE_PASS.load(std::sync::atomic::Ordering::Relaxed));
-            if let Some((fx, _)) = one {
-                let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
-                crate::glassfx::set_scales_on(fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite);
-            } // the same single piece as last frame: the effects are already set up for it
-            if !(single && gpu.last.get() == *id) {
-                let Some(m) = pieces.values().filter_map(|p| p.maps.as_ref()).find(|m| m.crop.as_raw() as usize == *id)
-                else {
-                    continue;
+            let single = geo.len() == 1;
+            let job = |g: &Geo| {
+                let [m_blur, m_sat, m_scale, m_op, m_frost, m_hue, m_k, m_rainbow] = g.nums;
+                let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
+                let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
+                // (the light blur under a fading piece is never stronger than the piece's own)
+                let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
+                let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat, m_hue, m_k));
+                let mk = mat_factor(m_op);
+                for (ch, b) in gpu.bends.iter().enumerate() {
+                    // (lighter mode: the one bend takes the middle colour's strength)
+                    let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
+                    let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * m_rainbow * k));
+                }
+                // (the one-pass shader: the same three bends, or the one)
+                let one = gpu.one.as_ref().filter(|_| ONE_PASS.load(std::sync::atomic::Ordering::Relaxed));
+                if let Some((fx, _)) = one {
+                    let s = |k: f32| m_scale * mk * (1.0 + split() * m_rainbow * k);
+                    crate::glassfx::set_scales_on(fx, if lite { [s(1.0); 3] } else { [s(0.0), s(1.0), s(2.0)] }, lite);
+                } // the same single piece as last frame: the effects are already set up for it
+                if !(single && gpu.last.get() == g.crop) {
+                    let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { return };
+                    gpu.blur.SetInput(0, &m.crop_img, true);
+                    gpu.blur_light.SetInput(0, &m.crop_img, true);
+                    gpu.hp_a.SetInput(0, &m.crop_img, true);
+                    gpu.hp_b.SetInput(0, &m.crop_img, true);
+                    gpu.blur_fade.SetInput(1, &m.grad, true);
+                    for b in gpu.bends.iter() {
+                        b.SetInput(1, &m.disp, true);
+                    }
+                    gpu.fade.SetInput(1, &m.mask, true);
+                    if let Some((fx, _)) = gpu.one.as_ref() {
+                        fx.SetInput(1, &m.disp, true);
+                        fx.SetInput(3, &m.mask, true);
+                    }
+                    gpu.last.set(if single { g.crop } else { 0 });
+                }
+                let img = match one {
+                    Some((_, o)) => o,
+                    None => &gpu.out,
                 };
-                gpu.blur.SetInput(0, &m.crop_img, true);
-                gpu.blur_light.SetInput(0, &m.crop_img, true);
-                gpu.hp_a.SetInput(0, &m.crop_img, true);
-                gpu.hp_b.SetInput(0, &m.crop_img, true);
-                gpu.blur_fade.SetInput(1, &m.grad, true);
-                for b in gpu.bends.iter() {
-                    b.SetInput(1, &m.disp, true);
-                }
-                gpu.fade.SetInput(1, &m.mask, true);
-                if let Some((fx, _)) = gpu.one.as_ref() {
-                    fx.SetInput(1, &m.disp, true);
-                    fx.SetInput(3, &m.mask, true);
-                }
-                gpu.last.set(if single { *id } else { 0 });
-            }
-            let img = match one {
-                Some((_, o)) => o,
-                None => &gpu.out,
+                let at = Vector2 { X: g.at[0], Y: g.at[1] };
+                dc.DrawImage(img, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             };
-            dc.DrawImage(img, Some(at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            match &area {
+                None => {
+                    dc.Clear(Some(&CLEAR));
+                    geo.iter().for_each(&job);
+                }
+                // (only the parts that change: each cleared and its glass drawn again, the rest of the picture untouched)
+                Some(parts) => {
+                    for r in parts {
+                        let clip = D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+                        let _ = dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        dc.Clear(Some(&CLEAR));
+                        geo.iter().filter(|g| meets(&g.at, r)).for_each(&job);
+                        let _ = dc.PopAxisAlignedClip();
+                    }
+                }
+            }
         }
-        let drawn = dc.EndDraw(None, None);
-        dc.SetTarget(None);
-        drawn?;
-        *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
-        let _ = gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if begin {
+            let ended = dc.EndDraw(None, None);
+            dc.SetTarget(None);
+            // (failed: nothing is known of the buffers, so all of it is drawn again)
+            ended?;
+        }
+        if show {
+            // (Windows is told which parts changed, so it only puts those on the screen again)
+            let shown = match &dirty {
+                Some(parts) if !parts.is_empty() => {
+                    let rects: Vec<RECT> = parts
+                        .iter()
+                        .map(|r| RECT { left: r[0] as i32, top: r[1] as i32, right: r[2] as i32, bottom: r[3] as i32 })
+                        .collect();
+                    let params = windows::Win32::Graphics::Dxgi::DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: rects.len() as u32,
+                        pDirtyRects: rects.as_ptr() as *mut RECT,
+                        pScrollRect: std::ptr::null_mut(),
+                        pScrollOffset: std::ptr::null_mut(),
+                    };
+                    let hr = gpu.swapchain.Present1(0, DXGI_PRESENT_DO_NOT_WAIT, &params);
+                    // (the graphics card still busy is tried again below; anything else refused: the whole picture)
+                    if hr.is_err() && hr.0 as u32 != 0x887A_000A {
+                        gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT)
+                    } else {
+                        hr
+                    }
+                }
+                _ => gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT),
+            };
+            let pieces_now = if paint {
+                geo.iter().map(|g| (g.pk, g.at, g.crop, g.nums)).collect()
+            } else {
+                last.as_ref().map(|l| l.pieces.clone()).unwrap_or_default()
+            };
+            *drawn = Some(if shown.is_ok() {
+                // (the buffer drawn into next is the one that was on the screen)
+                Drawn { pieces: pieces_now, looks: set, back: dirty, front: Some(Vec::new()) }
+            } else {
+                // (not shown yet, the graphics card was busy: the buffer keeps the newest picture, and it is shown in a moment)
+                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+                Drawn {
+                    pieces: pieces_now,
+                    looks: set,
+                    back: if paint { Some(Vec::new()) } else { back },
+                    front: dirty,
+                }
+            });
+        } else {
+            *drawn = last;
+        }
         if let Some(small) = probed {
             read_probe(&small);
         }
@@ -2192,6 +2463,7 @@ fn rebuild_capture() -> Result<()> {
             gpu.dc.SetTarget(None);
             drawn?;
             let _ = gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            redraw_all();
             gpu._item = item;
             gpu.pool = pool.clone();
             gpu.session = session.clone();
