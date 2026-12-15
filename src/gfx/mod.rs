@@ -1653,6 +1653,85 @@ impl Res {
     }
 }
 
+/// Settings -> "Glass: rim glow": a very faint glow from every glass rim into the glass, where the rim is lit (Apple's
+/// Control Center buttons). Off: nothing more is drawn.
+static RIM_GLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the rims' glow on or off.
+pub fn set_rim_glow(on: bool) {
+    RIM_GLOW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Settings -> "Glass: rim glow strength": how strong the glow is (1 = as faint as Apple's; 0 - 3).
+static RIM_GLOW_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F93_3333); // 1.15
+
+/// Sets how strong the rims' glow is.
+pub fn set_rim_glow_k(k: f32) {
+    let k = if k.is_finite() { k.clamp(0.0, 3.0) } else { 1.15 };
+    RIM_GLOW_K.store(k.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    /// The rims that already glow in the picture being drawn now (its drawing, its frame, each rim's place in device
+    /// px): a rim drawn with several lines glows once.
+    static GLOWN: std::cell::RefCell<(usize, u64, Vec<[f32; 4]>)> = const { std::cell::RefCell::new((0, 0, Vec::new())) };
+}
+
+/// The glow's rings, from the rim inward: how far in (px) and how bright where the rim is brightest. Faint: the four
+/// together lift the glass by about 6% right at the rim, fading to nothing 5 px in.
+const GLOW_RINGS: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.018), (4.8, 0.007)];
+
+/// Where a glass rim (Apple's Liquid Glass edge) is lit, along its edge (0 facing the light, 1 the far side).
+const GLOW_LIGHT: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.3), (1.0, 0.75)];
+
+impl<'a> Painter<'a> {
+    /// The dock's rim glow (Settings -> "Glass: rim glow"): lit at the top left and the bottom right, as its rim.
+    pub fn glass_glow(&self, r: Rect, radius: f32) {
+        self.rim_glow(r, radius, &GLOW_LIGHT, true, None, 1.0);
+    }
+
+    /// A rim's glow into its glass: rings just inside the edge, each lit where the rim is (`light`: along the edge, 0 - 1;
+    /// `corners` / `from` as the rim's own light), `k` how strong. Once per rim and picture, only with the setting on.
+    fn rim_glow(&self, r: Rect, radius: f32, light: &[(f32, f32)], corners: bool, from: Option<(f32, f32)>, k: f32) {
+        if !RIM_GLOW.load(std::sync::atomic::Ordering::Relaxed) || self.alpha <= 0.002 || r.w.min(r.h) < 10.0 {
+            return;
+        }
+        let m = self.local * self.base;
+        let d = [r.x * m.M11 + m.M31, r.y * m.M22 + m.M32, r.right() * m.M11 + m.M31, r.bottom() * m.M22 + m.M32];
+        let who = &*self.res as *const Res as usize;
+        let frame = self.res.frame;
+        let first = GLOWN.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.0 != who || g.1 != frame {
+                *g = (who, frame, Vec::new());
+            }
+            if g.2.iter().any(|e| (0..4).all(|i| (e[i] - d[i]).abs() < 3.5)) {
+                return false;
+            }
+            g.2.push(d);
+            true
+        });
+        if !first {
+            return;
+        }
+        let glow_k = f32::from_bits(RIM_GLOW_K.load(std::sync::atomic::Ordering::Relaxed));
+        if glow_k <= 0.001 {
+            return;
+        }
+        for (inset, a) in GLOW_RINGS {
+            if r.w.min(r.h) < 2.0 * inset + 4.0 {
+                break;
+            }
+            let mut stops = [(0.0f32, Color::white(0.0)); 8];
+            let n = light.len().min(8);
+            for (s, (t, w)) in stops.iter_mut().zip(light) {
+                *s = (*t, Color::white((a * k * w * glow_k).min(1.0)));
+            }
+            self.stroke_lit_raw(r.inset(inset), (radius - inset).max(0.0), 1.4, &stops[..n], corners, from);
+        }
+    }
+}
+
 impl<'a> Painter<'a> {
     /// Draw the glass rim: one picture, one call, pixel for pixel.
     pub fn draw_rim(&self, r: &RimPic, opacity: f32) {
@@ -1695,6 +1774,9 @@ impl<'a> Painter<'a> {
         if a <= 0.002 || r.w < 2.0 || r.h < 2.0 {
             return;
         }
+        // (Settings -> "Glass: rim glow": the glow into the glass, lit as the rim)
+        let lp = (r.cx() + dir.0 * 10_000.0, r.cy() + dir.1 * 10_000.0);
+        self.rim_glow(r, radius, &GLOW_LIGHT, true, Some(lp), k.clamp(0.5, 1.0));
         let sc = self.scale.max(0.5);
         let budget = r.w.min(r.h) * 0.5;
         let rad = radius.min(budget).max(0.0);
@@ -3138,6 +3220,32 @@ impl<'a> Painter<'a> {
     }
 
     fn stroke_rounded_lit_dir(
+        &self,
+        r: Rect,
+        radius: f32,
+        width: f32,
+        stops: &[(f32, Color)],
+        corners: bool,
+        from: Option<(f32, f32)>,
+    ) {
+        // (Settings -> "Glass: rim glow": where the outline is light, a faint glow into the glass; a dark line has none)
+        if RIM_GLOW.load(std::sync::atomic::Ordering::Relaxed) {
+            let lum = |c: &Color| c.a * (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b);
+            let top = stops.iter().map(|(_, c)| lum(c)).fold(0.0f32, f32::max);
+            if top > 0.01 {
+                let mut light = [(0.0f32, 0.0f32); 8];
+                let n = stops.len().min(8);
+                for (l, (t, c)) in light.iter_mut().zip(stops) {
+                    *l = (*t, lum(c) / top);
+                }
+                self.rim_glow(r, radius, &light[..n], corners, from, 1.0);
+            }
+        }
+        self.stroke_lit_raw(r, radius, width, stops, corners, from);
+    }
+
+    /// The lit outline itself (see `stroke_rounded_lit`).
+    fn stroke_lit_raw(
         &self,
         r: Rect,
         radius: f32,

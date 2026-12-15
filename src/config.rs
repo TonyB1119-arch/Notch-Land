@@ -796,6 +796,10 @@ pub struct MenubarCfg {
     /// The clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and lightly dark, as the widgets
     /// under the clock), on every piece of glass.
     pub grey_tint: bool,
+    /// A very faint glow from every glass rim into the glass, where the rim is lit (Apple's Control Center buttons).
+    pub rim_glow: bool,
+    /// How strong the rims' glow is (1 = as faint as Apple's Control Center icons; 0 - 3).
+    pub rim_glow_k: f32,
     /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
     pub thick_glass: bool,
     /// The macOS 26 look, on top of the thick look: a rainbow at the edges, a brighter double rim, a lighter, milkier body and
@@ -832,6 +836,8 @@ impl Default for MenubarCfg {
             mac_hud: true,
             clear_glass: true,
             grey_tint: false,
+            rim_glow: false,
+            rim_glow_k: 1.15,
             thick_glass: true,
             tahoe_glass: true,
             glass_shader: true,

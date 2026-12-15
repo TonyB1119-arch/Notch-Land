@@ -444,7 +444,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 69] = [
+const DOCK_MAP: [(u8, u8); 71] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -514,6 +514,8 @@ const DOCK_MAP: [(u8, u8); 69] = [
     (1, 23),
     (2, 5),
     (2, 6),
+    (2, 7),
+    (2, 8),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2025,6 +2027,24 @@ impl Settings {
             self.cfg.menubar.grey_tint,
             "menubar",
             "grey_tint",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 69, page),
+            "Glass: rim glow (a very faint glow from every glass rim into the glass, where its light is, as Apple's)",
+            self.cfg.menubar.rim_glow,
+            "menubar",
+            "rim_glow",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 70, page),
+            "Glass: rim glow strength (100% = as faint as Apple's Control Center icons)",
+            self.cfg.menubar.rim_glow_k,
+            (0.0, 3.0),
+            format!("{:.0}%", self.cfg.menubar.rim_glow_k * 100.0),
+            "menubar",
+            "rim_glow_k",
         );
         slider_row(
             ui,

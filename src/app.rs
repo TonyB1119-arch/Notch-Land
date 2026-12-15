@@ -995,6 +995,8 @@ impl App {
         crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
         crate::host::set_bend(self.cfg.launcher.glass_lens);
         crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
+        crate::gfx::set_rim_glow(self.cfg.menubar.rim_glow);
+        crate::gfx::set_rim_glow_k(self.cfg.menubar.rim_glow_k);
         crate::glasscap::set_outward(self.cfg.launcher.glass_out);
         crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
         crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
@@ -2497,6 +2499,8 @@ impl App {
                 crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
                 crate::host::set_bend(self.cfg.launcher.glass_lens);
                 crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
+                crate::gfx::set_rim_glow(self.cfg.menubar.rim_glow);
+                crate::gfx::set_rim_glow_k(self.cfg.menubar.rim_glow_k);
                 crate::glasscap::set_outward(self.cfg.launcher.glass_out);
                 crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
                 crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);

@@ -610,6 +610,10 @@ impl Dock {
                     p.draw_rim_to(pic, dst, 1.0);
                 }
             }
+            // (Settings -> "Glass: rim glow": a faint glow from the rim into the glass)
+            if self.cfg.glass {
+                p.glass_glow(bar, radius);
+            }
             // the white rim: thickness and brightness come from the settings
             let rw = self.cfg.rim_width;
             if self.cfg.glass && !clear && rw > 0.05 && self.cfg.rim_bright > 0.005 {
