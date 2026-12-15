@@ -779,6 +779,10 @@ impl Wd {
         if crate::menubar::clear_glass() {
             return;
         }
+        // p552: the Glass clock has no card: no copies of the wallpaper behind it
+        if self.spec.id == "glassclock" {
+            return;
+        }
         if self.beat % 90 == 0 {
             self.need = true;
         }
@@ -829,12 +833,14 @@ impl Wd {
         }
         // (the clear look: the card is live liquid glass, like the Control Center's)
         let clear = crate::menubar::clear_glass();
+        // p552: the Glass clock is only its digits and date: no card, no blur, no outline
+        let bare = self.spec.id == "glassclock";
         // (no screen copies: they make Windows redraw the screen without the glass)
         let light: Option<f32> = None;
         {
             let sc = self.scale;
             let (dw, dh) = dims_for(&self.spec.id, self.spec.size);
-            if clear {
+            if clear && !bare {
                 self.host.set_glass_styles(&[8]);
                 self.host.set_glass_bend(crate::host::bend_level());
                 self.host.set_glass(&[(Rect::new(sc, sc, (dw - 2.0) * sc, (dh - 2.0) * sc), corner * sc, 1.0)]);
@@ -858,41 +864,44 @@ impl Wd {
             p.clear();
             let r = Rect::new(0.0, 0.0, dw, dh);
             // (the Glass clock: the glass behind it as set, how dense and, with no live glass, its tint)
-            if spec.id == "glassclock" {
-                clock_veil(&mut p, r.inset(1.0), corner, clear);
-            }
-            if clear {
-                crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
-            } else {
-                match blur.as_ref() {
-                    // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
-                    // (macOS 27's widgets: a clearer glass, only lightly darkened, with a bright frost toward the top)
-                    Some(b) => {
-                        p.fill_rim_rounded(b, r.inset(1.0), corner, 1.0);
-                        p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.05, 0.06, 0.09, 0.20));
-                        if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), corner)) {
-                            p.fill_geometry_vgrad(
-                                &g,
-                                r.y,
-                                r.bottom(),
-                                &[(0.0, Color::white(0.14)), (0.5, Color::white(0.07)), (1.0, Color::white(0.04))],
-                            );
-                        }
-                    }
-                    None => p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.06, 0.07, 0.10, 0.88)),
+            // (p552: the Glass clock has no card)
+            if !bare {
+                if spec.id == "glassclock" {
+                    clock_veil(&mut p, r.inset(1.0), corner, clear);
                 }
-            }
-            // the wide bending edge, then the thin light along it
-            // (the clear look has its own hairline edge; otherwise the wide bending edge, then the thin light along it)
-            if !clear {
-                if let Some(g) = rim.as_ref() {
-                    p.draw_rim_to(g, g.rect, 1.0);
-                }
-                // (the thick look's rim, or the old thin light)
-                if crate::menubar::thick_glass() {
-                    crate::menubar::thick_rim(&p, r.inset(1.0), corner);
+                if clear {
+                    crate::menubar::with_light(light, || crate::menubar::glass_skin(&p, r.inset(1.0), corner));
                 } else {
-                    p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
+                    match blur.as_ref() {
+                        // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
+                        // (macOS 27's widgets: a clearer glass, only lightly darkened, with a bright frost toward the top)
+                        Some(b) => {
+                            p.fill_rim_rounded(b, r.inset(1.0), corner, 1.0);
+                            p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.05, 0.06, 0.09, 0.20));
+                            if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), corner)) {
+                                p.fill_geometry_vgrad(
+                                    &g,
+                                    r.y,
+                                    r.bottom(),
+                                    &[(0.0, Color::white(0.14)), (0.5, Color::white(0.07)), (1.0, Color::white(0.04))],
+                                );
+                            }
+                        }
+                        None => p.fill_rounded(r.inset(1.0), corner, Color::rgba(0.06, 0.07, 0.10, 0.88)),
+                    }
+                }
+                // the wide bending edge, then the thin light along it
+                // (the clear look has its own hairline edge; otherwise the wide bending edge, then the thin light along it)
+                if !clear {
+                    if let Some(g) = rim.as_ref() {
+                        p.draw_rim_to(g, g.rect, 1.0);
+                    }
+                    // (the thick look's rim, or the old thin light)
+                    if crate::menubar::thick_glass() {
+                        crate::menubar::thick_rim(&p, r.inset(1.0), corner);
+                    } else {
+                        p.stroke_rounded_lit(r.inset(0.75), corner - 0.75, 1.6, &LIT);
+                    }
                 }
             }
             paint(&mut p, &spec.id, spec.size, r);
@@ -1130,6 +1139,13 @@ fn glassclock(p: &mut Painter, _size: u8, r: Rect) {
         // "15 Sunday": the day, then its name
         let date = format!("{} {}", t.d, DAYS[t.dow as usize]);
         let st = TextStyle::new(15.0 * k, Color::white(0.80)).clock_font().weight(500).center();
+        // (p552: a soft shadow, so the date reads on any wallpaper without a card)
+        p.text_blurred(
+            &date,
+            Rect::new(r.x, r.y + 13.0 * k, r.w, 24.0 * k),
+            &TextStyle { color: Color::black(0.35), ..st },
+            3.0 * k,
+        );
         p.text(&date, Rect::new(r.x, r.y + 12.0 * k, r.w, 24.0 * k), &st);
         top = 30.0 * k;
     }

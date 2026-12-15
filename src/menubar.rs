@@ -3294,6 +3294,26 @@ impl MenuBar {
             toast_glass = crate::toasts::draw(&mut p, win_w, BAR_H);
         }
         // the lifted knobs of the sliders and switches get real glass (a lens: bent and lightly blurred), over the tiles
+        // p552: a very light blur in the gaps between the Control Center's buttons and between the clock's widgets: one
+        // piece the size of the panel, under the buttons' own glass (drawn first, and lying under them)
+        let gap_first = matches!(self.pan, Some(Panel::Control | Panel::Clock))
+            && !lay.glass.is_empty()
+            && lay.panel.w > 40.0
+            && lay.panel.h > 40.0;
+        if gap_first {
+            let pr = lay.panel;
+            // (its corners as round as the button in the panel's top left corner)
+            let rad = lay
+                .glass
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.0.x - pr.x).abs() + (a.0.y - pr.y).abs();
+                    let db = (b.0.x - pr.x).abs() + (b.0.y - pr.y).abs();
+                    da.total_cmp(&db)
+                })
+                .map_or(20.0, |g| g.1);
+            lay.glass.insert(0, (pr, rad, 1.0));
+        }
         let knob_from = lay.glass.len();
         lay.glass.extend(crate::modules::widgets::live_knobs_take().into_iter().filter(|k| k.2 > 0.02));
         if let Err(err) = self.host.end_draw() {
@@ -3374,7 +3394,10 @@ impl MenuBar {
             .iter()
             .enumerate()
             .map(|(i, (r, rad, _))| {
-                if i >= knob_from {
+                if gap_first && i == 0 {
+                    // p552: the gaps' light blur
+                    10
+                } else if i >= knob_from {
                     6
                 } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) {
                     // (clearer than Windows' blur: the app's own light blur, with rich colour)
@@ -4501,6 +4524,10 @@ impl MenuBar {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(lp);
+                // p552: the pointer on the menu bar's icons: the live glass gets ready, so a panel opens with its glass
+                if matches!(self.bar_at(x, y), Some(Bar::Side(_))) {
+                    crate::glasscap::warm(&self.host.compositor);
+                }
                 // (a slider of the pop-ups being dragged follows; over the pop-ups their knobs show)
                 if crate::toasts::drag_to(x, y) {
                     self.take_toast_cmds();

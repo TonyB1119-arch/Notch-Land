@@ -665,6 +665,8 @@ struct Glass {
     /// The edge bend on this piece: the live layer over it (none until it is used), and where it was put last.
     cap: Option<CapLayer>,
     rlast: [f32; 8],
+    /// p552: when it was last put under the other pieces (the count of pieces made then; 0: never)
+    low: u64,
 }
 
 impl Host {
@@ -677,7 +679,17 @@ impl Host {
         sprite.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
         sprite.SetIsVisible(false)?;
         self._root.Children()?.InsertAtBottom(&sprite)?;
-        Ok(Glass { sprite, geom, visible: false, last: [f32::NAN; 5], op: -1.0, cap: None, rlast: [f32::NAN; 8] })
+        GLASS_MADE.with(|c| c.set(c.get() + 1));
+        Ok(Glass {
+            sprite,
+            geom,
+            visible: false,
+            last: [f32::NAN; 5],
+            op: -1.0,
+            cap: None,
+            rlast: [f32::NAN; 8],
+            low: 0,
+        })
     }
 
     /// Create `n` pieces of blur ahead of time, so the first panel does not wait for them.
@@ -706,15 +718,26 @@ impl Host {
                 Err(_) => break,
             }
         }
+        // p552: the gaps' blur (style 10) lies under every other piece of glass of the window, so the buttons are always
+        // over it (a piece made since lies at the bottom: it is put under that one again)
+        let made = GLASS_MADE.with(|c| c.get());
+        for (i, g) in self.glass.iter_mut().enumerate() {
+            let gap = self.styles.get(i).is_some_and(|s| s & 15 == 10) && shapes.get(i).is_some_and(|s| s.2 > 0.002);
+            if gap && g.low != made && lower_glass(&self._root, g).is_ok() {
+                g.low = made;
+            }
+        }
         let amt = self.piece_amt.unwrap_or_else(bend_amount);
         let key = self._root.as_raw() as usize;
         let c = self.compositor.clone();
         for (i, g) in self.glass.iter_mut().enumerate() {
             let (r, rad, op) = shapes.get(i).copied().unwrap_or((Rect::default(), 0.0, 0.0));
             let on = op > 0.002 && r.w > 1.0 && r.h > 1.0;
-            if on != g.visible {
-                let _ = g.sprite.SetIsVisible(on);
-                g.visible = on;
+            // p552: the gaps' blur has no Windows blur under it (strong and grey: it would look milky)
+            let base_on = on && self.styles.get(i).map_or(true, |s| s & 15 != 10);
+            if base_on != g.visible {
+                let _ = g.sprite.SetIsVisible(base_on);
+                g.visible = base_on;
             }
             if !on {
                 bend_piece(&c, key, i, g, r, rad, 0.0, 0.0, 0);
@@ -743,6 +766,8 @@ impl Host {
                 // the launcher's own blur shows even with the edge bend off (it then bends nothing)
                 4 | 7 | 8 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
                 6 => amt.max(0.45),
+                // p552: the gaps' blur: blurred, never bent
+                10 => 0.002,
                 _ => amt,
             };
             bend_piece(&c, key, i, g, r, rad, op, amt, style);
@@ -1355,6 +1380,7 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     if !want {
         let _ = v.SetIsVisible(false);
         let _ = sv.SetIsVisible(false);
+        cap_unwait(key, idx);
         crate::glasscap::place(key, idx, None, 0, 0.0);
         return;
     }
@@ -1374,7 +1400,92 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let _ = rg.SetCornerRadius(v2((rad - 0.5).max(0.0), (rad - 0.5).max(0.0)));
     let _ = v.SetOpacity(op);
     let _ = sv.SetOpacity(op);
-    let _ = v.SetIsVisible(true);
-    let _ = sv.SetIsVisible(true);
     crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
+    // (the gaps' blur has no bright rim: only the buttons have one)
+    let rim_on = style & 15 != 10;
+    if !rim_on {
+        let _ = sv.SetIsVisible(false);
+    }
+    // p552: shown once its glass is drawn (until then the window's own blur under it shows, never an empty layer)
+    if crate::glasscap::shown(key, idx) {
+        let _ = v.SetIsVisible(true);
+        if rim_on {
+            let _ = sv.SetIsVisible(true);
+        }
+        cap_unwait(key, idx);
+    } else {
+        let _ = v.SetIsVisible(false);
+        let _ = sv.SetIsVisible(false);
+        cap_wait(key, idx, v, rim_on.then_some(sv));
+    }
+}
+
+thread_local! {
+    /// p552: live layers waiting until their glass is drawn: (window, piece, layer, its rim, since when)
+    static CAP_WAIT: std::cell::RefCell<Vec<(usize, usize, SpriteVisual, Option<ShapeVisual>, std::time::Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CAP_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// p552: how many pieces of glass have been made (a new one lies at the bottom: the gaps' blur goes under it again)
+    static GLASS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// p552: a live layer waits (hidden) until its glass is drawn; looked at every 16 ms while any waits.
+fn cap_wait(key: usize, idx: usize, v: &SpriteVisual, sv: Option<&ShapeVisual>) {
+    CAP_WAIT.with(|w| {
+        let mut w = w.borrow_mut();
+        match w.iter_mut().find(|e| e.0 == key && e.1 == idx) {
+            Some(e) => e.3 = sv.cloned(),
+            None => w.push((key, idx, v.clone(), sv.cloned(), std::time::Instant::now())),
+        }
+    });
+    if CAP_TIMER.with(|c| c.get()) == 0 {
+        let id = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, 16, Some(cap_tick)) };
+        CAP_TIMER.with(|c| c.set(id));
+    }
+}
+
+fn cap_unwait(key: usize, idx: usize) {
+    CAP_WAIT.with(|w| w.borrow_mut().retain(|e| !(e.0 == key && e.1 == idx)));
+}
+
+unsafe extern "system" fn cap_tick(_h: HWND, _m: u32, _id: usize, _t: u32) {
+    let left = CAP_WAIT.with(|w| {
+        let mut w = w.borrow_mut();
+        w.retain(|(key, idx, v, sv, t0)| {
+            // (drawn, or it has waited long enough: shown either way)
+            let ready = crate::glasscap::shown(*key, *idx) || t0.elapsed().as_millis() > 1200;
+            if ready {
+                let _ = v.SetIsVisible(true);
+                if let Some(s) = sv {
+                    let _ = s.SetIsVisible(true);
+                }
+            }
+            !ready
+        });
+        w.len()
+    });
+    if left == 0 {
+        let id = CAP_TIMER.with(|c| c.replace(0));
+        if id != 0 {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, id);
+        }
+    }
+}
+
+/// p552: put a piece of glass (its blur, its live layer and its rim) under all the others of its window.
+fn lower_glass(root: &ContainerVisual, g: &Glass) -> Result<()> {
+    let kids = root.Children()?;
+    let base: Visual = g.sprite.cast()?;
+    if let Some((v, _, _, sv, _)) = g.cap.as_ref() {
+        kids.Remove(sv)?;
+        kids.Remove(v)?;
+    }
+    kids.Remove(&base)?;
+    kids.InsertAtBottom(&base)?;
+    if let Some((v, _, _, sv, _)) = g.cap.as_ref() {
+        kids.InsertAbove(v, &base)?;
+        let over: Visual = v.cast()?;
+        kids.InsertAbove(sv, &over)?;
+    }
+    Ok(())
 }

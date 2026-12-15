@@ -745,6 +745,35 @@ pub fn hide_from_capture(hwnd: HWND) {
     }
 }
 
+/// p552: the pieces of glass on the screen (drawn at least once since they came), so a window shows a piece's live layer
+/// only once there is something in it: never an empty, see-through moment while the capture starts.
+static SHOWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// p552: piece `idx` of the window `root` has been drawn.
+pub fn shown(root: usize, idx: usize) -> bool {
+    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).contains(&(root, idx))
+}
+
+/// p552: the capture keeps running until then (ms): the pointer is on the menu bar's icons, so a panel with glass may open
+/// in a moment, and its glass is then ready at once.
+static WARM_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// p552: start the live picture ahead (if the liquid glass is on) and keep it for 3 seconds.
+pub fn warm(c: &Compositor) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !GLASS_ALL.load(Relaxed) || FAILED.with(|f| f.get()) {
+        return;
+    }
+    let now = clock_ms();
+    if running() && WARM_UNTIL.load(Relaxed) > now + 2500 {
+        return;
+    }
+    WARM_UNTIL.store(now + 3000, Relaxed);
+    if !running() {
+        let _ = source(c);
+    }
+}
+
 /// The capture is running.
 pub fn running() -> bool {
     SURFACE.with(|s| s.borrow().is_some())
@@ -1246,6 +1275,11 @@ fn win_pos(hwnd: isize) -> Option<(i32, i32)> {
 /// How much a button's lens blurs (hundredths, like the launcher's own blur): only a breath of it.
 const BTN_BLUR: i32 = 6;
 
+/// p552: the gaps between the Control Center's buttons (and the clock's widgets): a really light blur (screen pixels), and
+/// colours only a touch richer; no tint, no frost, no bend, so it never looks milky.
+const GAP_BLUR: f32 = 3.0;
+const GAP_SAT: f32 = 1.1;
+
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
 /// new ones each time it grows by a whole small pixel.
 fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
@@ -1280,6 +1314,8 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
                 7 if out == 0 => 4,
                 7 => 7,
                 // the Control Center's frosted glass (8: only what is under it; 9: Apple's way)
+                // p552: the gaps' light blur (never bent)
+                10 => 10,
                 8 => 8 + out,
                 // (a menu: the same, with a thin edge however long the list is)
                 9 => 8 + out + if CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed) { 64 } else { 0 },
@@ -1595,6 +1631,16 @@ struct Geo {
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
     let r = draw_in(gpu, pieces, frame);
+    // p552: which pieces are on the screen now
+    if r.is_ok() {
+        let now: Vec<(usize, usize)> = DRAWN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|d| d.pieces.iter().map(|e| e.0).collect())
+            .unwrap_or_default();
+        *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    }
     // (a picture that failed: all the glass is drawn again next time)
     if r.is_err() {
         redraw_all();
@@ -1725,6 +1771,8 @@ fn draw_in(
                 Some(e) => (e.1[0], e.1[1], e.1[2]),
                 None => (tint.0, tint.1, m.sat),
             };
+            // p552: the gaps' blur has no tint
+            let (t_k, t_sat) = if p.style & 15 == 10 { (0.0, m.sat) } else { (t_k, t_sat) };
             if p.hwnd == probe_hwnd {
                 let area = (s1.2 - s1.0) * (s1.3 - s1.1);
                 if probe_from.map_or(true, |f| area > f.0) {
@@ -2008,6 +2056,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let sk = ((key[4] >> 23) & 31) as f32 / 20.0;
     let light = (key[4] >> 22) & 1 == 1;
     let k4 = key[4] % 16;
+    // p552: the gaps' light blur
+    let gap = k4 == 10;
     let f_end = if fade >= 2 { 0.0 } else { 0.30 };
     // past the edge (Apple's way) or inside the glass
     let way = if k4 == 0 || k4 == 4 || k4 == 8 { -1.0 } else { 1.0 };
@@ -2023,7 +2073,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // (the clear look: Wacos's refraction on the Control Center's glass)
     // (the clear look: the launcher too, its own blur and bottom stretch kept)
     // (the clear look on every piece of live glass, only the Siri orb keeps its glass ball)
-    let clear = k4 != 3 && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
+    let clear = k4 != 3 && k4 != 10 && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
     // (the clear look: what lies inside is squeezed in toward the edge, the bend following the glass's curve, so lines lean
     // toward the nearest corner; no twist)
     let way = if clear { -1.0 } else { way };
@@ -2092,7 +2142,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     };
     // (Apple's Liquid Glass blur by place, in screen pixels: menus, bars and the dock 10, the Control Center 12, the orb
     // and the buttons 8, the launcher's own blur 8 to 15 along its slider)
-    let blur_px = if light {
+    let blur_px = if gap {
+        GAP_BLUR
+    } else if light {
         2.0
     } else if cc {
         f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed))
@@ -2334,7 +2386,13 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             crop_img: crop.cast()?,
             blur: blur_small,
             // (the clear look: the rich colour of the recording)
-            sat: if light || clear { 1.8 } else { 1.3 },
+            sat: if gap {
+                GAP_SAT
+            } else if light || clear {
+                1.8
+            } else {
+                1.3
+            },
             crop,
             disp: disp_b.cast()?,
             mask: mask_b.cast()?,
@@ -2517,6 +2575,11 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
         exclude_own(true);
         return;
     }
+    // p552: kept warm a moment (the pointer is on the menu bar's icons)
+    if clock_ms() < WARM_UNTIL.load(std::sync::atomic::Ordering::Relaxed) {
+        UNUSED.with(|u| u.set(None));
+        return;
+    }
     let since = UNUSED.with(|u| u.get()).unwrap_or_else(Instant::now);
     UNUSED.with(|u| u.set(Some(since)));
     if since.elapsed().as_secs_f32() > IDLE_S {
@@ -2526,6 +2589,7 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
 
 /// Stops the capture and gives its memory back (Notch-Land's windows show in screen captures again).
 fn stop_capture() {
+    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
     let t = TIMER.with(|t| t.replace(0));
     if t != 0 {
         unsafe {
