@@ -2106,6 +2106,43 @@ enum Bar {
     Side(Side),
 }
 
+// p559: a panel that opens shows once its glass is drawn: (the panel, since when, its glass showed last frame)
+thread_local! {
+    static OPEN_HOLD: std::cell::Cell<(Option<Panel>, Option<Instant>, bool)> =
+        const { std::cell::Cell::new((None, None, false)) };
+}
+
+/// p559: how much of a panel that is opening shows (0 while its glass is still being drawn for the first time, at most
+/// 0.15 s; then 1, the frame after its glass shows, once Windows has put the glass on the screen).
+fn open_hold(pan: Option<Panel>, waiting: bool) -> f32 {
+    OPEN_HOLD.with(|h| {
+        let (was, since, seen) = h.get();
+        if pan != was {
+            h.set((pan, pan.map(|_| Instant::now()), false));
+            return if pan.is_some() { 0.0 } else { 1.0 };
+        }
+        let Some(t) = since else { return 1.0 };
+        if t.elapsed().as_millis() > 150 {
+            h.set((pan, None, false));
+            return 1.0;
+        }
+        if waiting {
+            h.set((pan, since, false));
+            return 0.0;
+        }
+        if seen {
+            h.set((pan, None, false));
+            1.0
+        } else {
+            h.set((pan, since, true));
+            0.0
+        }
+    })
+}
+
+/// p559: the panel going is the Control Center or the widgets (or the one coming is): it fades out quickly.
+static QUICK_SWAP: AtomicBool = AtomicBool::new(false);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Panel {
     Menu(usize),
@@ -2887,7 +2924,10 @@ impl MenuBar {
         } else {
             (e * 1.5).min(1.0)
         };
-        let rim_a = self.rim_a;
+        // p559: a panel that opens shows once its glass is drawn
+        let hold = open_hold(self.pan, self.host.glass_waiting());
+        let fa = fa * hold;
+        let rim_a = self.rim_a * hold;
         let blur_a = self.blur_a;
         let cards = self.lay.rims.clone();
         CARD_A.store(self.cfg.glass_blur.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -3422,6 +3462,8 @@ impl MenuBar {
             static GLASS_PAN: std::cell::Cell<Option<Panel>> = const { std::cell::Cell::new(None) };
         }
         let was_pan = GLASS_PAN.with(|c| c.replace(self.pan));
+        // p559: (Windows' plain blur waits with it)
+        self.host.hold_base(hold < 0.5);
         if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan {
             self.host.glass_new();
         }
@@ -3535,6 +3577,13 @@ impl MenuBar {
                 // then the new one comes in, so nothing jumps
                 let fam = |q: Panel| matches!(q, Panel::Control | Panel::Ctl(_) | Panel::Focus);
                 let swap = was && prev.is_some_and(|q| q != k && fam(q) && fam(k));
+                // p559: the old panel fades out quickly first (its glass and its contents together) between the Control
+                // Center or the clock's widgets and another panel, so the new panel never shows over the old one's glass
+                let big = |q: Panel| matches!(q, Panel::Control | Panel::Clock);
+                let edit = |q: Panel| matches!(q, Panel::AddCtl | Panel::ClockEdit);
+                let quick = was && !swap && prev.is_some_and(|q| q != k && (big(q) || big(k)) && !edit(q) && !edit(k));
+                QUICK_SWAP.store(quick, Ordering::Relaxed);
+                let swap = swap || quick;
                 if swap {
                     self.pan_next = Some(k);
                     self.pan_to = 0.0;
@@ -3711,8 +3760,9 @@ impl MenuBar {
                 // (iOS 27: a soft settle, no wobble)
                 self.pan_s.set_params(0.34, 0.9);
             } else if self.pan_next.is_some() {
-                // (on the way to another panel: the old one goes softly first)
-                self.pan_s.set_params(0.22, 1.0);
+                // (on the way to another panel: the old one goes softly first; p559: quickly, to or from the Control
+                // Center or the widgets)
+                self.pan_s.set_params(if QUICK_SWAP.load(Ordering::Relaxed) { 0.12 } else { 0.22 }, 1.0);
             } else {
                 self.pan_s.set_params(if self.pan_to > self.pan_t { 0.20 } else { 0.15 }, 1.0);
             }

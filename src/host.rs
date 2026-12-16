@@ -748,7 +748,7 @@ impl Host {
             let (r, rad, op) = shapes.get(i).copied().unwrap_or((Rect::default(), 0.0, 0.0));
             let on = op > 0.002 && r.w > 1.0 && r.h > 1.0;
             // p552: the gaps' blur has no Windows blur under it (strong and grey: it would look milky)
-            let base_on = on && self.styles.get(i).map_or(true, |s| s & 15 != 10);
+            let base_on = on && self.styles.get(i).map_or(true, |s| s & 15 != 10) && BASE_HOLD.with(|h| h.get()) != key;
             if base_on != g.visible {
                 let _ = g.sprite.SetIsVisible(base_on);
                 g.visible = base_on;
@@ -788,6 +788,24 @@ impl Host {
         }
         // the live picture follows the pieces at once, even while the screen behind stands still
         crate::glasscap::flush();
+    }
+
+    /// p559: some live glass of this window is still waiting to be drawn for the first time.
+    pub fn glass_waiting(&self) -> bool {
+        let key = self._root.as_raw() as usize;
+        CAP_WAIT.with(|w| w.borrow().iter().any(|e| e.0 == key))
+    }
+
+    /// p559: Windows' plain blur under this window's glass is hidden (`true`) while a panel waits for its live glass.
+    pub fn hold_base(&self, on: bool) {
+        let key = self._root.as_raw() as usize;
+        BASE_HOLD.with(|h| {
+            if on {
+                h.set(key);
+            } else if h.get() == key {
+                h.set(0);
+            }
+        });
     }
 
     /// p558: the window shows another panel: its pieces of live glass are new ones (each waits until it is drawn).
@@ -1442,6 +1460,11 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
         let _ = sv.SetIsVisible(false);
         cap_wait(key, idx, v, rim_on.then_some(sv));
     }
+}
+
+thread_local! {
+    /// p559: the window whose plain blur is hidden while its panel waits for its live glass (0: none)
+    static BASE_HOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
