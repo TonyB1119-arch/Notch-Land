@@ -790,6 +790,11 @@ impl Host {
         crate::glasscap::flush();
     }
 
+    /// p558: the window shows another panel: its pieces of live glass are new ones (each waits until it is drawn).
+    pub fn glass_new(&self) {
+        crate::glasscap::renew(self._root.as_raw() as usize);
+    }
+
     /// The window moved (a widget being dragged): its live glass looks at the screen where the window is now.
     pub fn glass_follow(&mut self) {
         let key = self._root.as_raw() as usize;

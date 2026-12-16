@@ -3417,6 +3417,14 @@ impl MenuBar {
         // (the pop-ups' glass: the volume and brightness pop-up has the Control Center's frosted glass)
         let styles: Vec<u8> = styles.into_iter().chain(crate::toasts::glass_styles()).collect();
         self.host.set_glass_styles(&styles);
+        // p558: another panel: its glass is all new (never the last panel's picture for a moment)
+        thread_local! {
+            static GLASS_PAN: std::cell::Cell<Option<Panel>> = const { std::cell::Cell::new(None) };
+        }
+        let was_pan = GLASS_PAN.with(|c| c.replace(self.pan));
+        if was_pan.is_some() && self.pan.is_some() && was_pan != self.pan {
+            self.host.glass_new();
+        }
         self.host.set_glass(&shapes);
         crate::toasts::set_bar(self.hwnd);
         self.set_region();

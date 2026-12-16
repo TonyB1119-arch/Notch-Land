@@ -85,6 +85,8 @@ struct Piece {
     maps: Option<Maps>,
     /// How far in it is (0 - 1): the refraction grows in with it (materialize).
     op: f32,
+    /// p558: which time it was put where it is (a new number each time it comes again or jumps to another place)
+    gen: u32,
 }
 
 /// Made once for a shape (in small pixels): the picture under it with a margin, where each pixel takes its colour
@@ -645,6 +647,10 @@ pub fn flush() {
     if !DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || !running() {
         return;
     }
+    // p558: glass that came or jumped (a panel opened): the windows behind it are looked up now, not at the next look
+    if ST_NOW.swap(false, std::sync::atomic::Ordering::Relaxed) && see_through_on() {
+        unsafe { st_scan(HWND(std::ptr::null_mut()), 0, 0, 0) };
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("glass-redraw".into()).spawn(glass_redraw);
@@ -709,26 +715,38 @@ pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f3
     if shape.is_some() {
         hide_from_capture(HWND(hwnd as *mut _));
     }
+    // p558: a piece that came again, or jumped (another panel's place, or another size), is a new one: its layer waits
+    // until its glass is drawn where it is now, so it never shows what was drawn for where it was
+    let gen = placed_gen((root, idx), shape, style);
     // (only noted: the drawing thread may hold the lock for a while, and the windows must never wait for it)
     let mut q = PENDING.lock().unwrap_or_else(|p| p.into_inner());
     match q.iter_mut().find(|e| e.0 == root && e.1 == idx) {
-        Some(e) => *e = (root, idx, hwnd, shape, style, op),
-        None => q.push((root, idx, hwnd, shape, style, op)),
+        Some(e) => *e = (root, idx, hwnd, shape, style, op, gen),
+        None => q.push((root, idx, hwnd, shape, style, op, gen)),
     }
 }
 
 /// Pieces moved, made or taken away since the drawing thread last looked: (root, piece, window, shape, style). The app's
 /// windows only note their changes here, so they never wait while the glass is being drawn.
-type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, f32);
+type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, f32, u32);
 static PENDING: Mutex<Vec<Pend>> = Mutex::new(Vec::new());
 
 /// Takes the noted changes into the pieces (with the drawing lock held).
 fn apply_pending(s: &mut Shared) {
     let list = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
-    for (root, idx, hwnd, shape, style, op) in list {
+    for (root, idx, hwnd, shape, style, op, gen) in list {
         match shape {
             Some(sh) => {
-                let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op });
+                let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op, gen });
+                // p558: it jumped: the shape made for where it was is not kept for it
+                if p.gen != gen {
+                    p.gen = gen;
+                    if let Some(m) = p.maps.as_mut() {
+                        if let Some(t) = Instant::now().checked_sub(std::time::Duration::from_millis(100)) {
+                            m.made = t;
+                        }
+                    }
+                }
                 p.op = op;
                 p.hwnd = hwnd;
                 p.style = style;
@@ -759,11 +777,84 @@ pub fn hide_from_capture(hwnd: HWND) {
 
 /// p552: the pieces of glass on the screen (drawn at least once since they came), so a window shows a piece's live layer
 /// only once there is something in it: never an empty, see-through moment while the capture starts.
-static SHOWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// p558: with the time each was put where it is (a piece drawn for another place does not count).
+static SHOWN: Mutex<Vec<((usize, usize), u32)>> = Mutex::new(Vec::new());
 
-/// p552: piece `idx` of the window `root` has been drawn.
+/// p552: piece `idx` of the window `root` has been drawn (p558: where it is now).
 pub fn shown(root: usize, idx: usize) -> bool {
-    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).contains(&(root, idx))
+    let Some(gen) = PLACED.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|e| e.0 == (root, idx)).map(|e| e.2)
+    else {
+        return false;
+    };
+    SHOWN.lock().unwrap_or_else(|p| p.into_inner()).contains(&((root, idx), gen))
+}
+
+/// p558: each piece as it was last put: its shape, and which time it was put there.
+static PLACED: Mutex<Vec<((usize, usize), [f32; 6], u32, u32)>> = Mutex::new(Vec::new());
+/// p558: each window's count of new panels (`renew`): a piece put since is a new one, wherever it is.
+static EPOCH: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+static NEXT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// p558: glass came or jumped: the windows behind it are looked up at once (the glass that screenshots can see).
+static ST_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// p558: the number for a piece put at `shape` (`None`: taken away). A new number when it comes again, or jumps: moves
+/// by more than half its size (at least 48 pixels) or grows or shrinks by a third at once. A panel's own opening,
+/// zooming or swelling moves it a little each frame, which keeps the number. After `renew` every piece of the window
+/// that is put again is a new one.
+fn placed_gen(pk: (usize, usize), shape: Option<[f32; 6]>, style: u8) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ep = EPOCH.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|e| e.0 == pk.0).map_or(0, |e| e.1);
+    let mut v = PLACED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(sh) = shape else {
+        v.retain(|e| e.0 != pk);
+        return 0;
+    };
+    // (never more than a few hundred: only pieces on the screen are kept)
+    if v.len() > 512 {
+        v.clear();
+    }
+    let jump = |o: &[f32; 6], e: u32| {
+        // (another panel in the window)
+        if e != ep {
+            return true;
+        }
+        // (a knob slides fast under the finger: only coming again counts for it)
+        if style & 15 == 6 {
+            return false;
+        }
+        let moved = (o[0] + o[2] * 0.5 - sh[0] - sh[2] * 0.5).abs() + (o[1] + o[3] * 0.5 - sh[1] - sh[3] * 0.5).abs();
+        let sized = |a: f32, b: f32| a > 1.0 && b > 1.0 && (a > b * 1.33 || b > a * 1.33);
+        moved > (o[2].min(o[3]) * 0.5).max(48.0) || sized(o[2], sh[2]) || sized(o[3], sh[3])
+    };
+    let new = match v.iter_mut().find(|e| e.0 == pk) {
+        Some(e) if !jump(&e.1, e.3) => {
+            e.1 = sh;
+            return e.2;
+        }
+        Some(e) => {
+            e.1 = sh;
+            e.2 = NEXT_GEN.fetch_add(1, Relaxed);
+            e.3 = ep;
+            e.2
+        }
+        None => {
+            let g = NEXT_GEN.fetch_add(1, Relaxed);
+            v.push((pk, sh, g, ep));
+            g
+        }
+    };
+    ST_NOW.store(true, Relaxed);
+    new
+}
+
+/// p558: the window `root` shows another panel: each of its pieces of glass that is put again is a new one, and waits
+/// until it is drawn there (a piece that stays exactly where it was keeps showing).
+pub fn renew(root: usize) {
+    let mut v = EPOCH.lock().unwrap_or_else(|p| p.into_inner());
+    match v.iter_mut().find(|e| e.0 == root) {
+        Some(e) => e.1 = e.1.wrapping_add(1),
+        None => v.push((root, 1)),
+    }
 }
 
 /// p552: the capture keeps running until then (ms): the pointer is on the menu bar's icons, so a panel with glass may open
@@ -1537,7 +1628,7 @@ static NEED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// What the last picture of the glass held (small pixels), so the next one only draws again the glass that changed.
 struct Drawn {
     /// each piece: where it is drawn (left, top, right, bottom), its picture of the screen, and its numbers
-    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8])>,
+    pieces: Vec<((usize, usize), [f32; 4], usize, [f32; 8], u32)>,
     /// the settings that change every piece
     looks: [u32; 5],
     /// where the buffer drawn into next differs from the newest picture (`None`: anywhere; it may still hold an older one)
@@ -1653,17 +1744,19 @@ struct Geo {
     crop: usize,
     nums: [f32; 8],
     hwnd: isize,
+    /// p558: which time it was put where it is
+    gen: u32,
 }
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
     let r = draw_in(gpu, pieces, frame);
     // p552: which pieces are on the screen now
     if r.is_ok() {
-        let now: Vec<(usize, usize)> = DRAWN
+        let now: Vec<((usize, usize), u32)> = DRAWN
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .map(|d| d.pieces.iter().map(|e| e.0).collect())
+            .map(|d| d.pieces.iter().map(|e| (e.0, e.4)).collect())
             .unwrap_or_default();
         *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) = now;
     }
@@ -1816,6 +1909,7 @@ fn draw_in(
                 crop: m.crop.as_raw() as usize,
                 nums: [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
                 hwnd: p.hwnd,
+                gen: p.gen,
             });
         }
         *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
@@ -1850,7 +1944,7 @@ fn draw_in(
             let seen = seen.as_deref().unwrap_or(&[]);
             for (i, g) in geo.iter().enumerate() {
                 let before = l.pieces.iter().find(|e| e.0 == g.pk);
-                let same = before.is_some_and(|e| e.1 == g.at && e.2 == g.crop && e.3 == g.nums);
+                let same = before.is_some_and(|e| e.1 == g.at && e.2 == g.crop && e.3 == g.nums && e.4 == g.gen);
                 // (a few pixels to spare all round)
                 let behind = seen
                     .iter()
@@ -2039,7 +2133,7 @@ fn draw_in(
                 _ => gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT),
             };
             let pieces_now = if paint {
-                geo.iter().map(|g| (g.pk, g.at, g.crop, g.nums)).collect()
+                geo.iter().map(|g| (g.pk, g.at, g.crop, g.nums, g.gen)).collect()
             } else {
                 last.as_ref().map(|l| l.pieces.clone()).unwrap_or_default()
             };
@@ -2635,6 +2729,8 @@ fn stop_capture() {
     // p556: the windows filmed one by one are let go first
     st_stop();
     SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    // p558: nothing is drawn any more (a piece is shown again only once the new live picture has drawn it)
+    *DRAWN.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let t = TIMER.with(|t| t.replace(0));
     if t != 0 {
         unsafe {
