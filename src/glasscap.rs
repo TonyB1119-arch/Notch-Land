@@ -684,6 +684,10 @@ fn glass_redraw() {
         apply_pending(s);
         let Shared { gpu, pieces } = s;
         let Some(gpu) = gpu.as_ref() else { continue };
+        // p556: the glass moved or changed: the picture behind it is laid together again where it is now
+        if see_through_on() {
+            st_compose_now(gpu, pieces);
+        }
         if let Err(e) = draw(gpu, pieces, None) {
             diag(format_args!("drawing the glass failed: {e}"));
             note_lost(&e);
@@ -740,7 +744,8 @@ fn apply_pending(s: &mut Shared) {
 /// A window that is made (or shows glass) while the capture runs is left out of the live picture at once, not at the
 /// next check a quarter of a second later (long enough for the glass to see its own window).
 pub fn hide_from_capture(hwnd: HWND) {
-    if !running() {
+    // (p556: the window by window way keeps every window in screen pictures)
+    if !running() || see_through_on() {
         return;
     }
     unsafe {
@@ -1167,6 +1172,20 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 on_frame();
                 Ok(())
             }))?;
+            // p556: the window by window way: the screen itself is not filmed, and Notch-Land's windows stay in screen pictures
+            if see_through_on() {
+                st_start(&device, ((m.right - m.left).max(1) as u32, (m.bottom - m.top).max(1) as u32));
+                // (the screen's own capture is never started: its buffer is made as small as it can be)
+                let _ = pool.Recreate(
+                    &device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    1,
+                    windows::Graphics::SizeInt32 { Width: 1, Height: 1 },
+                );
+                exclude_own(false);
+                widget_affinity(false);
+                return Ok(());
+            }
             // Notch-Land's own windows are left out of the picture (else the glass would see itself)
             exclude_own(true);
             session.StartCapture()
@@ -1688,7 +1707,8 @@ fn draw_in(
         let seen = std::mem::replace(&mut *SEEN.lock().unwrap_or_else(|p| p.into_inner()), Some(Vec::new()));
         let mut full = NEED_FULL.swap(false, std::sync::atomic::Ordering::Relaxed) || seen.is_none();
         // the menu bar's panels open: a picture without the widgets first (for their own glass), then they come in
-        let want = SEE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed);
+        // (p556: the window by window way never films Notch-Land's widgets: nothing to do for them)
+        let want = SEE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed) && !see_through_on();
         if want && !gpu.widgets_in.get() {
             let size = src.GetPixelSize();
             if let Ok(copy) = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)) {
@@ -2446,6 +2466,12 @@ unsafe extern "system" fn display_settled(_h: HWND, _m: u32, _id: usize, _t: u32
     if !running() {
         return;
     }
+    // p556: the window by window way starts again for the screens as they are now
+    if see_through_on() {
+        stop_capture();
+        FAILED.with(|f| f.set(false));
+        return;
+    }
     match rebuild_capture() {
         Ok(()) => crate::log!("glass bend: the screens changed; the live picture follows them"),
         Err(e) => {
@@ -2568,6 +2594,12 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
         FAILED.with(|f| f.set(false));
         return;
     }
+    // p556: the setting changed: the glass starts again the other way (the glass windows ask for it again)
+    if ST_RESTART.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        stop_capture();
+        FAILED.with(|f| f.set(false));
+        return;
+    }
     let mut g = match SHARED.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -2580,8 +2612,10 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
     drop(g);
     if wanted {
         UNUSED.with(|u| u.set(None));
-        // a window made since the start is left out of the picture too
-        exclude_own(true);
+        // a window made since the start is left out of the picture too (p556: not the window by window way)
+        if !see_through_on() {
+            exclude_own(true);
+        }
         return;
     }
     // p552: kept warm a moment (the pointer is on the menu bar's icons)
@@ -2598,6 +2632,8 @@ unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
 
 /// Stops the capture and gives its memory back (Notch-Land's windows show in screen captures again).
 fn stop_capture() {
+    // p556: the windows filmed one by one are let go first
+    st_stop();
     SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
     let t = TIMER.with(|t| t.replace(0));
     if t != 0 {
@@ -2667,5 +2703,486 @@ fn exclude_own(on: bool) {
     }
     if !on {
         HIDDEN.with(|s| s.borrow_mut().clear());
+    }
+}
+
+// =================================================================================================================
+// p556: glass that screenshots, recordings and screen sharing can see (Settings -> Glass, experimental).
+//
+// The usual way films the whole screen, so Notch-Land's windows have to stay out of every screen picture (else the
+// glass would film itself and smear). This way films each window that lies behind the glass on its own (Windows'
+// window capture, the one recorders use for one window), and the desktop (wallpaper and icons), and lays them together
+// in their order into one picture of the screen. Notch-Land's windows are in none of those pictures, so they can stay
+// in screen pictures: Snipping Tool, PrtScn, recorders and screen sharing see the glass as it is, live.
+//
+// It costs about the same as the usual way with a few windows behind the glass: only windows that lie behind a piece of
+// glass are filmed (at most six; one that covers a piece all over hides the ones under it there), the desktop only when
+// some glass shows it, and the picture is laid together only where the glass is.
+
+/// The setting is on.
+static SEE_THROUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The setting changed while the glass ran: it starts again the other way.
+static ST_RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// At most this many windows are filmed at once.
+const ST_MAX: usize = 6;
+/// How often the windows behind the glass are looked up (ms).
+const ST_SCAN_MS: u32 = 100;
+
+thread_local! {
+    static ST_TIMER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Settings -> "Glass that screenshots and recordings can see".
+pub fn set_see_through(on: bool) {
+    if SEE_THROUGH.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        crate::log!("glass bend: glass seen by screenshots and recordings {}", if on { "on" } else { "off" });
+        if running() {
+            ST_RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The glass is made from the windows behind it, one by one (and stays in screen pictures).
+pub fn see_through_on() -> bool {
+    SEE_THROUGH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One window, filmed on its own.
+struct WinCap {
+    hwnd: isize,
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    /// The size of its newest picture (pixels).
+    size: (i32, i32),
+    /// Its newest picture as Direct2D reads it (with the buffer it wraps).
+    pic: Option<(usize, ID2D1Bitmap1)>,
+    /// It may be see-through in places (a layered window): what lies under it shows there.
+    clear: bool,
+    /// When it was last behind the glass (it is let go a moment after it no longer is).
+    wanted: Instant,
+    /// When its filming started (the glass waits a moment for its first picture, so it never shows a hole).
+    born: Instant,
+}
+
+struct Behind {
+    device: IDirect3DDevice,
+    /// The screen's size (pixels).
+    size: (u32, u32),
+    caps: Vec<WinCap>,
+    /// The windows behind the glass, bottom first (the desktop's own first), with where each was (screen pixels: left,
+    /// top, right, bottom).
+    order: Vec<(isize, [i32; 4])>,
+    /// Windows that cannot be filmed (tried again after five seconds).
+    bad: Vec<(isize, Instant)>,
+    /// The picture of the screen laid together from them.
+    pic: Option<ID2D1Bitmap1>,
+}
+
+// (used only while the lock is held, on the glass's own device, made for use from more than one thread)
+unsafe impl Send for Behind {}
+
+static BEHIND: Mutex<Option<Behind>> = Mutex::new(None);
+
+/// Where a window is on the screen as it is seen (without its invisible resize border; screen pixels).
+fn st_rect(h: isize) -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut rc = RECT::default();
+    let hw = HWND(h as *mut _);
+    unsafe {
+        if DwmGetWindowAttribute(
+            hw,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hw, &mut rc).ok()?;
+        }
+    }
+    (rc.right > rc.left && rc.bottom > rc.top).then_some([rc.left, rc.top, rc.right, rc.bottom])
+}
+
+/// Where the glass is (screen pixels), with the margin each piece takes its picture from.
+fn st_areas(pieces: &HashMap<(usize, usize), Piece>) -> Vec<[i32; 4]> {
+    let mut v = Vec::with_capacity(pieces.len());
+    for p in pieces.values() {
+        let Some((wl, wt)) = win_pos(p.hwnd) else { continue };
+        let (cx, cy) = (wl as f32 + p.shape[0] + p.shape[2] * 0.5, wt as f32 + p.shape[1] + p.shape[3] * 0.5);
+        let (w, h) = match p.maps.as_ref() {
+            Some(m) => (m.size.0 * DOWN, m.size.1 * DOWN),
+            None => (p.shape[2] + 128.0, p.shape[3] + 128.0),
+        };
+        if w < 1.0 || h < 1.0 {
+            continue;
+        }
+        v.push([
+            (cx - w * 0.5).floor() as i32 - 2,
+            (cy - h * 0.5).floor() as i32 - 2,
+            (cx + w * 0.5).ceil() as i32 + 2,
+            (cy + h * 0.5).ceil() as i32 + 2,
+        ]);
+    }
+    v
+}
+
+fn st_meets(a: &[i32; 4], b: &[i32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Films one window on its own; each new picture of it redraws the glass.
+fn st_film(device: &IDirect3DDevice, h: isize) -> Result<WinCap> {
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(h as *mut _))? };
+    let size = item.Size()?;
+    let pool =
+        Direct3D11CaptureFramePool::CreateFreeThreaded(device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+    // (its menus and pop-ups with it, where Windows can: Windows 11 24H2)
+    let _ = session.SetIncludeSecondaryWindows(true);
+    let clear = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED};
+        GetWindowLongW(HWND(h as *mut _), GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
+    };
+    pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+        st_frame(h);
+        Ok(())
+    }))?;
+    session.StartCapture()?;
+    Ok(WinCap {
+        hwnd: h,
+        _item: item,
+        pool,
+        session,
+        size: (size.Width, size.Height),
+        pic: None,
+        clear,
+        wanted: Instant::now(),
+        born: Instant::now(),
+    })
+}
+
+/// Starts the window by window way (the glass has just started).
+fn st_start(device: &IDirect3DDevice, size: (u32, u32)) {
+    *BEHIND.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(Behind { device: device.clone(), size, caps: Vec::new(), order: Vec::new(), bad: Vec::new(), pic: None });
+    let t = unsafe { SetTimer(None, 0, ST_SCAN_MS, Some(st_scan)) };
+    ST_TIMER.with(|c| c.set(t));
+    crate::log!("glass bend: the glass is made from the windows behind it (screenshots and recordings see it)");
+    diag(format_args!("window by window started"));
+}
+
+/// Stops it and lets go of every window it films (the glass stops, or starts again the other way).
+fn st_stop() {
+    let t = ST_TIMER.with(|c| c.replace(0));
+    if t != 0 {
+        unsafe {
+            let _ = KillTimer(None, t);
+        }
+    }
+    let b = BEHIND.lock().unwrap_or_else(|p| p.into_inner()).take();
+    // (closed outside the lock: a picture on its way may be waiting for it)
+    if let Some(b) = b {
+        for c in b.caps {
+            let _ = c.session.Close();
+            let _ = c.pool.Close();
+        }
+    }
+}
+
+/// The windows on the screen that can be behind the glass, top first: shown, not minimised, not hidden away on another
+/// desktop, and not Notch-Land's own.
+unsafe extern "system" fn st_each(h: HWND, lp: LPARAM) -> BOOL {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic};
+    let v = &mut *(lp.0 as *mut Vec<(isize, [i32; 4])>);
+    if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+        return BOOL(1);
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
+        return BOOL(1);
+    }
+    if let Some(r) = st_rect(h.0 as isize) {
+        v.push((h.0 as isize, r));
+    }
+    BOOL(1)
+}
+
+/// Every tenth of a second: which windows lie behind the glass now. New ones are filmed, ones no longer behind it
+/// are let go a moment later, and the glass is drawn again when one moved or the order changed.
+unsafe extern "system" fn st_scan(_h: HWND, _m: u32, _id: usize, _t: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowLongW, IsWindow, GWL_EXSTYLE, WS_EX_LAYERED};
+    let mut gone: Vec<WinCap> = Vec::new();
+    {
+        let mut g = match SHARED.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            // (busy drawing: next time)
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let Some(s) = g.as_mut() else { return };
+        apply_pending(s);
+        let areas = st_areas(&s.pieces);
+        let mut bg = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(b) = bg.as_mut() else { return };
+        let mut wins: Vec<(isize, [i32; 4])> = Vec::with_capacity(64);
+        let _ = EnumWindows(Some(st_each), LPARAM(&mut wins as *mut _ as isize));
+        // top first: a window that covers a piece all over hides what lies under it there (a see-through one does not)
+        let mut covered = vec![false; areas.len()];
+        let mut want: Vec<(isize, [i32; 4])> = Vec::new();
+        // the desktop's own windows (the wallpaper and the icons; on older Windows two or three of them), bottom first
+        let mut desk: Vec<(isize, [i32; 4])> = Vec::new();
+        for (h, r) in wins {
+            if covered.iter().all(|c| *c) {
+                break;
+            }
+            // (a window that cannot be filmed hides nothing: what is under it is shown instead of a hole)
+            if b.bad.iter().any(|x| x.0 == h) {
+                continue;
+            }
+            let kind = win_kind(h);
+            if kind == "Progman" || kind == "WorkerW" {
+                if desk.len() < 3 && areas.iter().any(|a| st_meets(a, &r)) {
+                    desk.insert(0, (h, r));
+                }
+                continue;
+            }
+            if want.len() >= ST_MAX {
+                continue;
+            }
+            let clear = GetWindowLongW(HWND(h as *mut _), GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
+            let mut hit = false;
+            for (i, a) in areas.iter().enumerate() {
+                if covered[i] || !st_meets(a, &r) {
+                    continue;
+                }
+                hit = true;
+                if !clear && r[0] <= a[0] && r[1] <= a[1] && r[2] >= a[2] && r[3] >= a[3] {
+                    covered[i] = true;
+                }
+            }
+            if hit {
+                want.push((h, r));
+            }
+        }
+        want.reverse();
+        // (the desktop only where some glass still shows it)
+        if !covered.iter().all(|c| *c) {
+            desk.extend(want);
+            want = desk;
+        }
+        let now = Instant::now();
+        for h in want.iter().map(|w| w.0) {
+            if let Some(c) = b.caps.iter_mut().find(|c| c.hwnd == h) {
+                c.wanted = now;
+                continue;
+            }
+            if b.bad.iter().any(|x| x.0 == h) {
+                continue;
+            }
+            match st_film(&b.device, h) {
+                Ok(c) => {
+                    diag(format_args!("{} is filmed for the glass", win_kind(h)));
+                    b.caps.push(c);
+                }
+                Err(e) => {
+                    diag(format_args!("{} cannot be filmed ({e})", win_kind(h)));
+                    b.bad.push((h, now));
+                }
+            }
+        }
+        b.bad.retain(|x| x.1.elapsed().as_secs() < 5);
+        let mut i = 0;
+        while i < b.caps.len() {
+            let c = &b.caps[i];
+            if c.wanted.elapsed().as_millis() > 1500 || !IsWindow(Some(HWND(c.hwnd as *mut _))).as_bool() {
+                gone.push(b.caps.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        // (a window moved, came or went: the glass over where it was and where it is is drawn again; windows that only
+        // changed places: all of it)
+        if b.order != want {
+            let same = b.order.len() == want.len() && b.order.iter().all(|x| want.contains(x));
+            if same {
+                redraw_all();
+            } else if let Some(gpu) = s.gpu.as_ref() {
+                let (ox, oy) = (gpu.origin.0 as f32, gpu.origin.1 as f32);
+                let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(v) = seen.as_mut() {
+                    for x in
+                        b.order.iter().filter(|x| !want.contains(x)).chain(want.iter().filter(|x| !b.order.contains(x)))
+                    {
+                        v.push([x.1[0] as f32 - ox, x.1[1] as f32 - oy, x.1[2] as f32 - ox, x.1[3] as f32 - oy]);
+                    }
+                }
+            }
+            b.order = want;
+            REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // (closed outside the locks)
+    for c in gone {
+        diag(format_args!("{} is no longer filmed", win_kind(c.hwnd)));
+        let _ = c.session.Close();
+        let _ = c.pool.Close();
+    }
+}
+
+/// A new picture of one of the windows behind the glass (on Windows' capture thread): kept, and the glass drawn again.
+fn st_frame(hwnd: isize) {
+    let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_mut() else { return };
+    apply_pending(s);
+    let Shared { gpu, pieces } = s;
+    let Some(gpu) = gpu.as_ref() else { return };
+    let mut bg = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(b) = bg.as_mut() else { return };
+    let device = b.device.clone();
+    let Some(c) = b.caps.iter_mut().find(|c| c.hwnd == hwnd) else { return };
+    let Ok(frame) = c.pool.TryGetNextFrame() else { return };
+    let got = (|| -> Result<()> {
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let shot: IDXGISurface = unsafe { access.GetInterface()? };
+        let id = shot.as_raw() as usize;
+        if c.pic.as_ref().map_or(true, |k| k.0 != id) {
+            // (an ordinary window is solid all over: what Windows leaves in its corners is not used as see-through)
+            let alpha = if c.clear { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE };
+            let bm =
+                unsafe { gpu.dc.CreateBitmapFromDxgiSurface(&shot, Some(&props(alpha, D2D1_BITMAP_OPTIONS_NONE)))? };
+            c.pic = Some((id, bm));
+        }
+        Ok(())
+    })();
+    // the window changed size: its pictures follow (the next one comes at the new size)
+    let content = frame.ContentSize().ok();
+    let _ = frame.Close();
+    if let Some(cs) = content {
+        if cs.Width > 0 && cs.Height > 0 && (cs.Width, cs.Height) != c.size {
+            c.size = (cs.Width, cs.Height);
+            let _ = c.pool.Recreate(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, cs);
+        }
+    }
+    if got.is_err() {
+        return;
+    }
+    // (what changed: where this window is)
+    if let Some(r) = st_rect(hwnd) {
+        let (ox, oy) = (gpu.origin.0 as f32, gpu.origin.1 as f32);
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = seen.as_mut() {
+            v.push([r[0] as f32 - ox, r[1] as f32 - oy, r[2] as f32 - ox, r[3] as f32 - oy]);
+        }
+    }
+    // (at most about 60 times a second; a picture left undrawn is drawn a moment later if no newer one comes)
+    let since = clock_ms().saturating_sub(LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+    if since < 15 {
+        TAIL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+        *w = true;
+        WAKE_CV.notify_one();
+        return;
+    }
+    if st_compose(gpu, pieces, b) {
+        if let Err(e) = draw(gpu, pieces, None) {
+            diag(format_args!("drawing the glass failed: {e}"));
+            note_lost(&e);
+        }
+        LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Lays the pictures of the desktop and the windows behind the glass together, bottom first, where the glass is, into one
+/// picture of the screen, and hands it to the glass. False when there is nothing to show yet.
+fn st_compose(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>, b: &mut Behind) -> bool {
+    let dc = &gpu.dc;
+    let (ox, oy) = gpu.origin;
+    let (sw, sh) = (b.size.0 as f32, b.size.1 as f32);
+    // where the glass is, kept inside the screen
+    let mut reg = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for a in st_areas(pieces) {
+        reg = [
+            reg[0].min((a[0] - ox) as f32),
+            reg[1].min((a[1] - oy) as f32),
+            reg[2].max((a[2] - ox) as f32),
+            reg[3].max((a[3] - oy) as f32),
+        ];
+    }
+    let reg = [reg[0].max(0.0), reg[1].max(0.0), reg[2].min(sw), reg[3].min(sh)];
+    if reg[2] <= reg[0] || reg[3] <= reg[1] {
+        return false;
+    }
+    unsafe {
+        if b.pic.is_none() {
+            b.pic = dc
+                .CreateBitmap(
+                    D2D_SIZE_U { width: b.size.0, height: b.size.1 },
+                    None,
+                    0,
+                    &props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_TARGET),
+                )
+                .ok();
+        }
+        let Some(pic) = b.pic.clone() else { return false };
+        // (a window just filmed: the glass keeps what it showed until its first picture comes, at most half a second)
+        if b.order
+            .iter()
+            .any(|(h, _)| b.caps.iter().any(|c| c.hwnd == *h && c.pic.is_none() && c.born.elapsed().as_millis() < 500))
+        {
+            return false;
+        }
+        // (where each window is now: one being dragged is drawn where it is, not where it was at the last look)
+        let list: Vec<(isize, [i32; 4])> = b.order.iter().map(|(h, r)| (*h, st_rect(*h).unwrap_or(*r))).collect();
+        dc.SetTarget(&pic);
+        dc.BeginDraw();
+        dc.PushAxisAlignedClip(
+            &D2D_RECT_F { left: reg[0], top: reg[1], right: reg[2], bottom: reg[3] },
+            D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+        for (h, r) in list {
+            let Some(c) = b.caps.iter().find(|c| c.hwnd == h) else { continue };
+            let Some((_, bm)) = c.pic.as_ref() else { continue };
+            let px = bm.GetPixelSize();
+            let w = (c.size.0.min(px.width as i32)) as f32;
+            let hh = (c.size.1.min(px.height as i32)) as f32;
+            let (x, y) = ((r[0] - ox) as f32, (r[1] - oy) as f32);
+            dc.DrawBitmap(
+                bm,
+                Some(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + hh }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: hh }),
+                None,
+            );
+        }
+        dc.PopAxisAlignedClip();
+        let done = dc.EndDraw(None, None);
+        dc.SetTarget(None);
+        if done.is_err() {
+            return false;
+        }
+        *gpu.shot.borrow_mut() = Some((usize::MAX, pic));
+    }
+    true
+}
+
+/// The glass changed while no window behind it did (it moved, grew or came): the picture is laid together again
+/// where the glass is now (on the redraw thread, the shared lock held).
+fn st_compose_now(gpu: &Gpu, pieces: &HashMap<(usize, usize), Piece>) {
+    let mut bg = BEHIND.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(b) = bg.as_mut() {
+        // (only the glass that moved is drawn again: the picture is the same where the rest of it is)
+        let _ = st_compose(gpu, pieces, b);
     }
 }

@@ -807,6 +807,9 @@ pub struct MenubarCfg {
     pub tahoe_glass: bool,
     /// The live glass drawn by one small shader on the graphics card (much lighter; off: Direct2D's own effects, as before).
     pub glass_shader: bool,
+    /// p556: glass that screenshots, recordings and screen sharing can see: made from each window behind it, filmed on its
+    /// own (experimental; off: the whole screen is filmed and Notch-Land's windows stay out of screen pictures).
+    pub see_through: bool,
     /// The Control Center as in macOS 26's video: its edit mode with the gallery beside it, thin sliders and its colours (off: the
     /// look before).
     pub cc26: bool,
@@ -841,6 +844,7 @@ impl Default for MenubarCfg {
             thick_glass: true,
             tahoe_glass: true,
             glass_shader: true,
+            see_through: false,
             cc26: true,
             liquid_glass: true,
             glass_lite: true,

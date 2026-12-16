@@ -2900,6 +2900,7 @@ impl MenuBar {
         GREY_TINT.store(self.cfg.grey_tint, Ordering::Relaxed);
         crate::glasscap::set_tahoe(self.cfg.tahoe_glass);
         crate::glasscap::set_one_pass(self.cfg.glass_shader);
+        crate::glasscap::set_see_through(self.cfg.see_through);
         CC26.store(self.cfg.cc26, Ordering::Relaxed);
         crate::glasscap::set_lite(self.cfg.glass_lite);
         // (a panel or a pop-up open: its glass shows the desktop widgets)

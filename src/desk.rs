@@ -771,7 +771,12 @@ impl Wd {
         let mut aff = 0u32;
         let ok =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(self.hwnd, &mut aff) }.is_ok();
-        if ok && aff != WDA_EXCLUDEFROMCAPTURE.0 {
+        // p556: with the clear look and the glass that screenshots can see, the card's glass never films the screen: it
+        // stays in screen pictures
+        let keep_in = crate::menubar::clear_glass() && crate::glasscap::see_through_on();
+        if ok && keep_in && aff != windows::Win32::UI::WindowsAndMessaging::WDA_NONE.0 {
+            let _ = unsafe { SetWindowDisplayAffinity(self.hwnd, windows::Win32::UI::WindowsAndMessaging::WDA_NONE) };
+        } else if ok && !keep_in && aff != WDA_EXCLUDEFROMCAPTURE.0 {
             let _ = unsafe { SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE) };
             self.invalidate();
         }

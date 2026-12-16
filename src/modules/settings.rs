@@ -427,7 +427,7 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 51.5,
+        9 => 52.5,
         10 => 14.0,
         11 => 22.0,
         12 => 28.0,
@@ -444,7 +444,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 71] = [
+const DOCK_MAP: [(u8, u8); 72] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -516,6 +516,8 @@ const DOCK_MAP: [(u8, u8); 71] = [
     (2, 6),
     (2, 7),
     (2, 8),
+    // p556: glass that screenshots can see
+    (3, 17),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2103,6 +2105,15 @@ impl Settings {
             self.cfg.menubar.glass_shader,
             "menubar",
             "glass_shader",
+        );
+        // p556
+        toggle_row(
+            ui,
+            dock_row(body, 71, page),
+            "Glass: show in screenshots and recordings (experimental: films each window behind the glass)",
+            self.cfg.menubar.see_through,
+            "menubar",
+            "see_through",
         );
         toggle_row(
             ui,
