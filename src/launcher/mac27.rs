@@ -57,8 +57,9 @@ fn orb_dy() -> f32 {
 }
 /// The least time (seconds) the capsule keeps thinking, even when the answer is already there.
 const MIN_THINK: f32 = 2.3;
-/// How long (seconds) the thinking capsule is a small round disc of dots before it opens and the words come in.
-const DISC_T: f32 = 0.8;
+/// How long (seconds) the thinking dots take to come (one dot, then the ring) before the words come in (p555: the
+/// video).
+const DISC_T: f32 = 0.40;
 
 /// The pill, the results panel and the assistant card are this wide (dips; 400 times the "bar width" setting);
 /// the pill is this tall.
@@ -151,7 +152,7 @@ const REVEAL_EDGE: f32 = 96.0;
 const CHIP_H: f32 = 38.0;
 const PANEL_R: f32 = 24.0;
 /// The small capsule shown while the answer is on its way.
-const WORK_H: f32 = 52.0;
+const WORK_H: f32 = 41.0;
 /// The assistant card: where its top edge is, and how short and how tall it gets.
 const CARD_TOP: f32 = 22.0;
 const CARD_MIN: f32 = 230.0;
@@ -497,9 +498,10 @@ const LOOK_H: f32 = 430.0;
 
 fn label_text(stage: usize, _q: &str) -> String {
     // as in the macOS 27 video: the capsule says what it is doing, and the words change as it goes on
-    match stage % 3 {
+    match stage % 4 {
         0 => "Working",
-        1 => "Looking into it",
+        1 => "Searching",
+        2 => "Looking into it",
         _ => "Going over results",
     }
     .to_string()
@@ -3711,10 +3713,13 @@ impl Spot {
                 ((top_y() + (PH - d) * 0.5 + orb_dy()).max(2.0), d, d)
             }
             Phase::Find => (top_y(), pw(), PH + q_extra()),
-            // thinking: first a small round disc of dots, then it opens to the right into the capsule with the words
+            // thinking (p555, the video): for 0.1 s the bar stays as it is while a dot swells on it, then it snaps
+            // into the pill, its top edge where the bar's was, already as wide as its words
             Phase::Working => {
-                let w = if self.t_work < DISC_T { WORK_H } else { self.label_w };
-                (top_y() + (PH - WORK_H) * 0.5, w, WORK_H)
+                if self.t_work < 0.1 {
+                    return (self.top, self.w, self.h);
+                }
+                (top_y(), self.label_w, WORK_H)
             }
             Phase::Look => (ctop(), LOOK_W, LOOK_H),
             Phase::Siri => {
@@ -4280,7 +4285,8 @@ pub(super) fn think_line(p: &mut Painter, x: f32, cy: f32, ring: f32, ts: f32, s
         v * v * (3.0 - 2.0 * v)
     };
     let base = p.alpha;
-    dots_in(p, x + ring, cy, ring, spin, 1.0, (ts / 0.55).min(1.0));
+    let _ = spin;
+    dots(p, x + ring, cy, ring, ts, 1.0);
     // which phrase (the first stays 1.8 s, then each 2.4 s), the one before it, and how far the change has gone
     let i = if ts < 1.8 { 0 } else { 1 + ((ts - 1.8) / 2.4) as usize };
     let since = if i == 0 { ts } else { ts - 1.8 - (i - 1) as f32 * 2.4 };
@@ -4342,108 +4348,67 @@ pub(super) fn bubble(p: &mut Painter, b: Rect, rad: f32, col: Color) {
 }
 
 thread_local! {
+    /// The thinking pill's clock (seconds, and when it was last read while thinking, so the dots keep turning while
+    /// the pill grows into the card), its words' width as drawn, and when its words last changed.
+    static WORK_CLOCK: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+    static WORK_TW: std::cell::Cell<(usize, f32)> = const { std::cell::Cell::new((usize::MAX, 0.0)) };
+    static LABEL_AT: std::cell::Cell<(usize, Option<Instant>)> = const { std::cell::Cell::new((usize::MAX, None)) };
+}
+
+thread_local! {
     /// When the launcher's Siri card started waiting for the answer (the clock of its thinking words).
     static CARD_WAIT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The thinking dots of macOS 27: seven dots in a ring that never move. A slow, wide swell of light goes round them
-/// (clockwise): as it comes, each dot slowly grows, brightens and gets a soft glow like the text caret's (blue at the
-/// top, violet in the middle, warm at the bottom), then slowly shrinks back, so the ring only looks as if it turns
-/// (`spin` is where the swell is, 0 - 1; `k` the size).
-fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, spin: f32, k: f32) {
-    dots_in(p, cx, cy, ring, spin, k, 1.0);
-}
-
-/// The same dots as they come in (`reveal` 0 - 1): the first dot shows alone, then the others grow out of it one
-/// after another and spread out to their places on the ring. At 1 it is exactly the ring `dots` draws.
-fn dots_in(p: &mut Painter, cx: f32, cy: f32, ring: f32, spin: f32, k: f32, reveal: f32) {
-    const N: usize = 7;
-    const G: usize = 8;
+/// p555: Siri's thinking dots, measured frame by frame from the macOS 27 video: six white dots, 60 degrees apart on
+/// a ring (10.2 dips across the pill's 41), turning clockwise at 43 degrees a second. A swell runs round them, also
+/// clockwise, once every 1.12 s, quicker over the top and slower under the bottom: where it is the dots are big (3.6
+/// dips) with a soft white glow that lights the glass round them, and away from it they are small (1.6), in a bell
+/// 65 degrees wide. It starts (`t`, seconds since the question went out, from 0) as one dot that swells for 0.1 s,
+/// then bursts into the ring by 0.4 s. The dots' size follows `ring`, times `k`.
+fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, t: f32, k: f32) {
+    use std::f32::consts::{PI, TAU};
     let base = p.alpha;
-    // every five seconds, for two of them (after three of the usual swell), the dots trade places as in the
-    // video: they flow over to the left into a loose column of bigger dots, a few small ones drifting to the right,
-    // then spread back into the ring (each a moment after the one before, so it flows)
-    const GATHER: [(f32, f32, f32); N] = [
-        (0.18, -0.42, 0.75),
-        (0.46, -0.05, 0.70),
-        (0.22, 0.38, 0.75),
-        (-0.40, 0.58, 1.45),
-        (-0.47, 0.20, 1.60),
-        (-0.45, -0.18, 1.55),
-        (-0.38, -0.55, 1.40),
-    ];
-    let clock = THINK_EPOCH.with(|e| {
-        let t0 = e.get().unwrap_or_else(|| {
-            let now = Instant::now();
-            e.set(Some(now));
-            now
-        });
-        t0.elapsed().as_secs_f32()
-    });
-    let phase = clock % 5.0;
-    let trade = if phase > 3.0 { (phase - 3.0) / 2.0 } else { -1.0 };
-    let ease = |x: f32| {
-        let x = x.clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
+    let sc = ring / 10.2 * k;
+    let t = t.max(0.0);
+    if t < 0.133 {
+        // one dot first, swelling (5.3 to 6.6 dips), a touch smaller again just before it bursts
+        let r = if t < 0.1 { 5.3 + 13.0 * t } else { 6.6 - 33.0 * (t - 0.1) };
+        p.fill_circle(cx, cy, r * sc, Color::white(1.0));
+        return;
+    }
+    let ease = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
     };
-    for i in 0..N {
-        let u = i as f32 / N as f32;
-        let ang = u * std::f32::consts::TAU;
-        // how far the crest of the swell is from this dot: 0 on it, 1 on the other side of the ring
-        let d = (spin - u).rem_euclid(1.0);
-        let d = d.min(1.0 - d) * 2.0;
-        // a wide raised cosine: the size and the light rise and fall gently, with no corner anywhere
-        let lit = if d < 0.95 { 0.5 + 0.5 * (std::f32::consts::PI * d / 0.95).cos() } else { 0.0 };
-        // a big dot also sits a touch further out, as in the video
-        let rad = ring * (1.0 + 0.06 * lit);
-        // coming in: how far this dot has grown out of the first one (a smooth 0 - 1)
-        let rv = ((reveal.clamp(0.0, 1.0) * (N as f32 + 2.0) - i as f32) / 2.0).clamp(0.0, 1.0);
-        let rv = rv * rv * (3.0 - 2.0 * rv);
-        if rv <= 0.0 {
-            continue;
-        }
-        let (dx, dy) = (cx + rad * ang.sin() * rv, cy - rad * ang.cos() * rv);
-        let size = (1.35 + 1.45 * lit) * k * rv;
-        // trading places: off the ring toward its spot in the column (or off to the right), and back
-        let (dx, dy, size, lit) = if trade >= 0.0 {
-            let s = (trade - 0.04 * i as f32).clamp(0.0, 1.0);
-            let e = ease(s / 0.35) * (1.0 - ease((s - 0.62) / 0.38));
-            let (gx, gy, gs) = GATHER[i];
-            let (tx, ty) = (cx + gx * ring * 1.25, cy + gy * ring * 1.25);
-            (dx + (tx - dx) * e, dy + (ty - dy) * e, size * (1.0 + (gs - 1.0) * e), lit.max(0.55 * e))
-        } else {
-            (dx, dy, size, lit)
-        };
-        // the glow of the brighter dots: many very faint layers (as the caret's), so it fades with no steps
-        if lit > 0.12 {
-            for j in 0..G {
-                let f = 1.0 - j as f32 / G as f32; // 1 at the outside, near 0 by the dot
-                let gr = size + (1.0 + 6.5 * f) * k * lit;
-                let al = (0.05 * (1.0 - f).powf(1.4) + 0.012) * lit;
-                let r = Rect::centered(dx, dy, gr * 2.0, gr * 2.0);
-                if let Some(g) = p.path(|b| rr(b, r, gr)) {
-                    p.fill_geometry_vgrad(
-                        &g,
-                        r.y,
-                        r.bottom(),
-                        &[
-                            (0.0, Color::rgba(0.30, 0.62, 1.0, al)),
-                            (0.5, Color::rgba(0.78, 0.46, 1.0, al)),
-                            (1.0, Color::rgba(1.0, 0.56, 0.34, al)),
-                        ],
-                    );
-                }
+    // bursting: the dots fly out to the ring with a strong ease-out, at once tiny, then grow to their sizes
+    let x = ((t - 0.133) / 0.267).clamp(0.0, 1.0);
+    let spread = 1.0 - (1.0 - x).powf(2.5);
+    let shrink = ease(x / 0.25);
+    let grow = ease((x - 0.25) / 0.75);
+    // (angles from the right, clockwise; the swell's pace fitted to every frame: quickest at the top)
+    let rot = (-56.5 + 43.0 * t).to_radians();
+    let psi = (-50.0 + 321.4 * t).to_radians();
+    let swell = psi + 0.4 * psi.sin() - PI * 0.5;
+    for i in 0..6 {
+        let a = rot + i as f32 * TAU / 6.0;
+        let d = (a - swell + PI).rem_euclid(TAU) - PI;
+        let g = (-0.5 * (d / 1.134) * (d / 1.134)).exp();
+        let full = 0.4406 * (13.0 + 53.0 * g).sqrt();
+        let r = (5.5 + (1.2 - 5.5) * shrink + (full - 1.2) * grow) * sc;
+        let (dx, dy) = (cx + ring * spread * a.cos(), cy + ring * spread * a.sin());
+        let lit = g * grow;
+        if lit > 0.05 {
+            // the glow: four faint white discs, the widest faintest (it lights the glass about 5 dips round a big dot)
+            p.alpha = base * 0.075 * lit;
+            for j in 0..4 {
+                p.fill_circle(dx, dy, r + (6.0 - 1.5 * j as f32) * sc, Color::white(1.0));
             }
         }
-        p.alpha = base * (0.72 + 0.28 * lit);
-        p.fill_circle(dx, dy, size, Color::white(1.0));
-        p.alpha = base;
+        p.alpha = base * (0.86 + 0.14 * g);
+        p.fill_circle(dx, dy, r, Color::white(1.0));
     }
-}
-
-thread_local! {
-    /// When the thinking dots first showed (their clock for trading places every five seconds).
-    static THINK_EPOCH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    p.alpha = base;
 }
 
 thread_local! {
@@ -5510,14 +5475,17 @@ impl Launcher {
         // the words of the capsule change over: the old ones rise away, the new ones come up from below
         if s.phase == Phase::Working {
             // "Working", then "Looking into it", "Going over results", "Working" again, ... while it waits
-            let want = if s.t_work < 1.6 { 0 } else { [1usize, 2, 0][((s.t_work - 1.6) / 1.9) as usize % 3] };
+            let want = if s.t_work < 2.9 { 0 } else { 1 + ((s.t_work - 2.9) / 3.2) as usize % 3 };
             if want != s.label {
                 s.label_prev = s.label;
                 s.label = want;
                 s.label_t = 0.0;
             }
         }
-        s.label_w = (WORK_H + 30.0 + 8.0 * label_len as f32).clamp(120.0, 240.0);
+        // (p555: 47 dips to the words, the words as drawn, then 17)
+        let tw = WORK_TW.with(|c| c.get());
+        let tw = if tw.0 == s.label && tw.1 > 1.0 { tw.1 } else { 7.6 * label_len as f32 };
+        s.label_w = 64.0 + tw;
         if snap {
             (s.top, s.w, s.h) = (t, w, h);
             (s.a_find, s.a_work, s.a_siri, s.a_look) = (af, aw, asi, alk);
@@ -5600,16 +5568,43 @@ impl Launcher {
                     s.ghost.clear();
                 }
             }
-            s.label_t = logic::follow(s.label_t, 1.0, dt, 6.0, 0.004);
+            // (the words change over in 0.4 s: the old ones melt away in the first 0.08 s)
+            s.label_t = (s.label_t + dt / 0.40).min(1.0);
             s.a_look = logic::follow(s.a_look, alk, dt, 12.0, 0.004);
-            spring_k(&mut s.top, &mut s.vt, t, dt, sk, sd);
+            // (p555: thinking, as in the video: the bar snaps into the pill in about four frames with no bounce, and
+            // the pill widens smoothly when its words change)
+            let apple = s.phase == Phase::Working;
+            let (hk, hd) = if apple { (900.0, 60.0) } else { (sk, sd) };
+            spring_k(&mut s.top, &mut s.vt, t, dt, hk, hd);
             // (on its way to the orb the bar gets thin first and narrows after, as in the video)
             let to_orb = s.voice.is_some() && s.phase == Phase::Find;
-            let (wk, wd) = if to_orb { (sk * 0.45, sd * 0.68) } else { (sk, sd) };
+            let (wk, wd) = if to_orb {
+                (sk * 0.45, sd * 0.68)
+            } else if apple {
+                if s.t_work < 0.6 {
+                    (1600.0, 80.0)
+                } else {
+                    (330.0, 36.3)
+                }
+            } else {
+                (sk, sd)
+            };
             spring_k(&mut s.w, &mut s.vw, w, dt, wk, wd);
-            spring_k(&mut s.h, &mut s.vh, h, dt, sk, sd);
-            s.a_find = logic::follow(s.a_find, af, dt, fr, 0.004);
-            s.a_work = logic::follow(s.a_work, aw, dt, if morph { 14.0 } else { fr }, 0.004);
+            spring_k(&mut s.h, &mut s.vh, h, dt, hk, hd);
+            s.a_find = logic::follow(s.a_find, af, dt, if apple { 30.0 } else { fr }, 0.004);
+            s.a_work = logic::follow(
+                s.a_work,
+                aw,
+                dt,
+                if morph {
+                    14.0
+                } else if apple {
+                    30.0
+                } else {
+                    fr
+                },
+                0.004,
+            );
             s.a_siri = logic::follow(s.a_siri, asi, dt, if morph { 6.0 } else { fr }, 0.004);
         }
         // the swell of light goes slowly round the dots (once every 2.4 seconds or so)
@@ -7817,6 +7812,9 @@ impl Launcher {
         let a_find = a_find * (1.0 - orb_raw);
         let (label, label_prev, label_t) = (self.sp.label, self.sp.label_prev, logic::ease_out(self.sp.label_t));
         let (lt_new, lt_old) = (label_text(label, &self.sp.bubble), label_text(label_prev, &self.sp.bubble));
+        // (p555: the words' change, the thinking clock, and how wide the pill is meant to be)
+        let (lt_raw, tw_now, working, lw_goal) =
+            (self.sp.label_t, self.sp.t_work, self.sp.phase == Phase::Working, self.sp.label_w);
         let wx = if self.sp_wx() { self.wx.clone() } else { None };
         let calc_info =
             if self.sp_calc() { self.hits.first().map(|h| (h.detail.clone(), h.name.clone())) } else { None };
@@ -8257,10 +8255,10 @@ impl Launcher {
                         shape.x,
                         shape.right(),
                         &[
-                            (0.0, Color::black(0.95)),
-                            (0.35, Color::black(0.86)),
-                            (0.75, Color::black(0.52)),
-                            (1.0, Color::black(0.30)),
+                            (0.0, Color::black(0.93)),
+                            (0.5, Color::black(0.91)),
+                            (0.8, Color::black(0.86)),
+                            (1.0, Color::black(0.80)),
                         ],
                     );
                 }
@@ -8535,58 +8533,83 @@ impl Launcher {
             }
 
             // -- waiting: the spinner and what is going on ---------------------------------------------------
+            // p555: as in the video, frame by frame: the dots (see `dots`) sit in the middle of the pill's round left
+            // end; while the bar is still turning into the pill they start 12 dips further left, on the bar's line of
+            // words, and glide there. The words come out of a blur as one, then dim and brighten again every 2.1 s.
             if a_work > 0.01 {
-                let _ = (&lt_old, label_t);
+                let _ = (label_prev, label_t, t_rev, spin);
                 p.alpha = base * a_work;
-                // the dots sit in the middle of the round end (the capsule starts as a small round disc of them)
-                let (sx, sy) = (shape.x + shape.h * 0.5, shape.cy());
-                let wk = 0.55 + 0.45 * pop(a_work);
-                dots(&mut p, sx, sy, 11.5 * wk, spin, 1.18 * wk);
-                // the words come in one at a time from the left as the disc opens into the capsule, each fading up and
-                // settling into place; the capsule only uncovers them, so they are never squeezed or cut with "..."
-                let st = TextStyle::new(15.5, Color::white(0.92)).semibold();
-                let lx = shape.x + shape.h * 0.5 + 21.0;
-                p.push_clip(shape);
-                // when the words change, the old ones melt away into a blur and drift up, and the new ones come in one
-                // at a time out of a blur (the capsule eases to its new width meanwhile)
-                let changing = label != label_prev && label_t < 0.999 && t_rev > DISC_T + 0.6;
-                if changing {
-                    let fade = (1.0 - label_t * 2.2).max(0.0);
-                    if fade > 0.001 {
-                        p.alpha = base * a_work * fade;
-                        let (ow, _) = p.measure(&lt_old, &st);
-                        let r_old = Rect::new(lx, shape.y - 4.0 * label_t, ow + 12.0, shape.h);
-                        p.text_blurred(&lt_old, r_old, &st, 5.0 * label_t);
-                    }
-                }
-                let mut pre = String::new();
-                for (j, wd) in lt_new.split(' ').enumerate() {
-                    if j > 0 {
-                        pre.push(' ');
-                    }
-                    pre.push_str(wd);
-                    let r = if changing {
-                        (label_t - 0.25 - 0.12 * j as f32) / 0.35
+                let tw = WORK_CLOCK.with(|c| {
+                    let (last, at) = c.get();
+                    if working {
+                        c.set((tw_now, Some(Instant::now())));
+                        tw_now
                     } else {
-                        (t_rev - DISC_T - 0.05 - 0.14 * j as f32) / 0.32
+                        last + at.map_or(0.0, |a| a.elapsed().as_secs_f32())
+                    }
+                });
+                let m = if working { ((PH - shape.h) / (PH - WORK_H)).clamp(0.0, 1.0) } else { 1.0 };
+                let sx = shape.cx() - lw_goal * 0.5 + WORK_H * 0.5 - 12.0 * (1.0 - m);
+                let sy = shape.y + if working { shape.h.min(PH) * 0.5 } else { WORK_H * 0.5 };
+                dots(&mut p, sx, sy, 10.2, tw, 1.0);
+                let st = TextStyle::new(15.0, Color::white(1.0)).semibold();
+                let lx = sx + 26.5;
+                let (nw, _) = p.measure(&lt_new, &st);
+                WORK_TW.with(|c| c.set((label, nw)));
+                let since = LABEL_AT.with(|c| {
+                    let (l, at) = c.get();
+                    match at {
+                        Some(a) if l == label => a.elapsed().as_secs_f32(),
+                        _ => {
+                            c.set((label, Some(Instant::now())));
+                            0.0
+                        }
+                    }
+                });
+                // the words' breath: bright for 0.57 s, dimming to 42 % over 0.66 s, dim for 0.27 s, back over 0.6 s
+                let breath = |s: f32| -> f32 {
+                    if s <= 0.0 {
+                        return 1.0;
+                    }
+                    let s = s % 2.1;
+                    let e = |v: f32| {
+                        let v = v.clamp(0.0, 1.0);
+                        v * v * (3.0 - 2.0 * v)
                     };
-                    let r = r.clamp(0.0, 1.0);
-                    let r = r * r * (3.0 - 2.0 * r);
-                    if r <= 0.001 {
-                        continue;
-                    }
-                    let (end, _) = p.measure(&pre, &st);
-                    let (ww, _) = p.measure(wd, &st);
-                    // (a soft light runs over the words, left to right, while it waits)
-                    let wx = (lx + end - ww * 0.5 - shape.x) / shape.w.max(1.0);
-                    let shine = 0.62 + 0.38 * (0.5 + 0.5 * ((now_t * 2.6 - wx * 5.0) * 1.0).cos());
-                    p.alpha = base * a_work * r * shine;
-                    let wr = Rect::new(lx + end - ww, shape.y + 3.0 * (1.0 - r), ww + 8.0, shape.h);
-                    let blur = 4.0 * (1.0 - r);
-                    if blur > 0.3 {
-                        p.text_blurred(wd, wr, &st, blur);
+                    if s < 0.57 {
+                        1.0
+                    } else if s < 1.23 {
+                        1.0 - 0.58 * e((s - 0.57) / 0.66)
+                    } else if s < 1.5 {
+                        0.42
                     } else {
-                        p.text(wd, wr, &st);
+                        0.42 + 0.58 * e((s - 1.5) / 0.6)
+                    }
+                };
+                let line = |dx: f32, w: f32| Rect::new(lx + dx, sy - WORK_H * 0.5, w + 12.0, WORK_H);
+                p.push_clip(shape);
+                // the first words come out of a blur where they stand; later ones come in from 8 dips to the right as
+                // the old ones melt away to the left
+                let (r, dx, lit) = if label == 0 {
+                    ((tw - DISC_T) / 0.27, 0.0, tw - DISC_T - 0.27)
+                } else {
+                    let r = ((lt_raw - 0.2) / 0.675).clamp(0.0, 1.0);
+                    (r, 8.0 * (1.0 - r) * (1.0 - r), since - 0.35)
+                };
+                if label != 0 && lt_raw < 0.2 {
+                    let fo = lt_raw / 0.2;
+                    let (ow, _) = p.measure(&lt_old, &st);
+                    p.alpha = base * a_work * (1.0 - fo);
+                    p.text_blurred(&lt_old, line(-4.0 * fo, ow), &st, 6.0 * fo);
+                }
+                let r = r.clamp(0.0, 1.0);
+                if r > 0.001 {
+                    p.alpha = base * a_work * (1.0 - (1.0 - r) * (1.0 - r)) * breath(lit);
+                    let blur = 6.0 * (1.0 - r).powf(1.5);
+                    if blur > 0.3 {
+                        p.text_blurred(&lt_new, line(dx, nw), &st, blur);
+                    } else {
+                        p.text(&lt_new, line(dx, nw), &st);
                     }
                 }
                 p.pop_clip();
