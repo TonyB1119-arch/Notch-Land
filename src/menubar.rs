@@ -3301,7 +3301,8 @@ impl MenuBar {
             && lay.panel.w > 40.0
             && lay.panel.h > 40.0;
         if gap_first {
-            let pr = lay.panel;
+            // p553: a little past the panel, so its soft fade lies across the edge
+            let pr = lay.panel.expand(8.0);
             // (its corners as round as the button in the panel's top left corner)
             let rad = lay
                 .glass
@@ -3311,7 +3312,8 @@ impl MenuBar {
                     let db = (b.0.x - pr.x).abs() + (b.0.y - pr.y).abs();
                     da.total_cmp(&db)
                 })
-                .map_or(20.0, |g| g.1);
+                .map_or(20.0, |g| g.1)
+                + 8.0;
             lay.glass.insert(0, (pr, rad, 1.0));
         }
         let knob_from = lay.glass.len();

@@ -571,9 +571,16 @@ pub fn set_launcher_blur(v: f32) {
     LAUNCHER_BLUR.store(v.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The launcher's own blur (0 = it uses Windows' blur).
+/// The launcher's own blur.
+/// p553: the launcher always blurs with Notch-Land's own blur (so the glass blur slider changes it, like the Control
+/// Center); the setting at 0 means the default strength, never Windows' blur that no slider can change.
 pub fn launcher_blur() -> f32 {
-    f32::from_bits(LAUNCHER_BLUR.load(std::sync::atomic::Ordering::Relaxed))
+    let v = f32::from_bits(LAUNCHER_BLUR.load(std::sync::atomic::Ordering::Relaxed));
+    if v <= 0.0 {
+        0.6
+    } else {
+        v
+    }
 }
 
 /// Sets which way the rim bends (from the settings); the shapes are made again the next frame.
@@ -2246,7 +2253,11 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                     band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
                 }
             };
-            let a = if orb || cover {
+            let a = if gap {
+                // p553: the gaps' blur fades out softly toward its edge (no hard square edge)
+                let f = ((0.5 - d) / (32.0 / DOWN)).clamp(0.0, 1.0);
+                f * f * (3.0 - 2.0 * f)
+            } else if orb || cover {
                 (0.5 - d).clamp(0.0, 1.0)
             } else {
                 k * k * (3.0 - 2.0 * k) * (0.5 - d).clamp(0.0, 1.0)

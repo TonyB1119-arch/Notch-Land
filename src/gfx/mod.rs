@@ -752,6 +752,21 @@ impl<'a> Painter<'a> {
         true
     }
 
+    /// p553: draw only inside a geometry (any shape, holes too) until `pop_round_clip`.
+    pub fn push_geo_clip(&self, g: &ID2D1Geometry, bounds: Rect) {
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rf(bounds),
+            geometricMask: ManuallyDrop::new(Some(g.clone())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.dc.PushLayer(&params, None::<&ID2D1Layer>) };
+        let _ = ManuallyDrop::into_inner(params.geometricMask);
+    }
+
     pub fn pop_round_clip(&self) {
         unsafe { self.dc.PopLayer() }
     }

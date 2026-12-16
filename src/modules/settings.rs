@@ -1788,10 +1788,10 @@ impl Settings {
         slider_row(
             ui,
             dock_row(body, 36, page),
-            "Launcher blur (0 = Windows' blur)",
+            "Launcher blur strength (0 = default; the glass blur slider scales it too)",
             l.own_blur,
             (0.0, 1.0),
-            if l.own_blur <= 0.0 { "Windows".to_string() } else { format!("{:.0}%", l.own_blur * 100.0) },
+            if l.own_blur <= 0.0 { "Default".to_string() } else { format!("{:.0}%", l.own_blur * 100.0) },
             "launcher",
             "own_blur",
         );
@@ -2049,7 +2049,7 @@ impl Settings {
         slider_row(
             ui,
             dock_row(body, 68, page),
-            "Glass: blur behind everything (menu bar, menus, Control Center, widgets, dock; 0 = none)",
+            "Glass: blur behind everything (menu bar, menus, Control Center, widgets, dock, launcher, Siri; 0 = none)",
             self.cfg.launcher.glass_blur_k,
             (0.0, 3.0),
             format!("{:.0}%", self.cfg.launcher.glass_blur_k * 100.0),

@@ -4121,26 +4121,86 @@ fn rim_motion(speed: f32) -> bool {
     })
 }
 
+thread_local! {
+    /// p553: what of the launcher takes clicks (the pill, the panel, the button under it...), without the room left round
+    /// it for the shadow
+    static SP_HIT: std::cell::Cell<(f32, f32, f32, f32)> = const { std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)) };
+}
+
 fn rim_moving() -> f32 {
     RIM_MOTION.with(|c| c.get().0)
 }
 
 /// Apple's adaptive shadow: a soft shadow just outside the glass (not under it), lighter over a light background.
-fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32) {
-    if k <= 0.01 {
+/// p553: Apple's launcher shadow (measured in the macOS 27 video): about 0.34 dark right under the glass, fading out over
+/// ~35 px below, ~25 px at the sides and hardly any above. One soft shadow picture (made once), drawn 1.6 times larger,
+/// low in the glass and narrower than it, and only outside the glass (and outside `hole`, the results under the bar).
+fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: Option<(Rect, f32)>) {
+    if k <= 0.01 || r.w < 8.0 || r.h < 8.0 {
         return;
     }
-    let a = k * (0.16 + 0.18 * (1.0 - light_bg));
-    for i in 1..=7 {
-        let s = i as f32 * 1.6;
-        let f = 1.0 - i as f32 / 8.0;
-        p.stroke_rounded(
-            Rect::new(r.x - s, r.y - s + 2.0, r.w + 2.0 * s, r.h + 2.0 * s),
-            rad + s,
-            2.4,
-            Color::black(a * f * f),
-        );
+    let a = (k * (0.50 + 0.22 * (1.0 - light_bg))).min(1.0);
+    let big = r.expand(64.0);
+    let Some(g) = p.path(|b| {
+        b.rounded_rect(big, 0.0, true);
+        b.smooth_rounded_rect_ccw(r, rad);
+        if let Some((hr, hrad)) = hole {
+            if hr.w > 2.0 && hr.h > 2.0 {
+                b.smooth_rounded_rect_ccw(hr, hrad);
+            }
+        }
+    }) else {
+        return;
+    };
+    // the shadow's own shape: inside the glass, low and narrow, so it shows mostly below and a little at the sides
+    let (side, top) = ((r.w * 0.3).min(10.0), (r.h * 0.4).min(24.0));
+    let s = Rect::new(r.x + side, r.y + top, r.w - 2.0 * side, (r.h - top - 4.0).max(2.0));
+    let z = 1.6;
+    let (cx, cy) = (s.cx(), s.y + s.h * 0.5);
+    p.push_geo_clip(&g, big);
+    let prev = p.push_scale(z, cx, cy);
+    p.shadow(
+        Rect::new(cx - s.w / (2.0 * z), cy - s.h / (2.0 * z), s.w / z, s.h / z),
+        (rad - side * 0.5).max(4.0) / z,
+        a,
+    );
+    p.pop_local(prev);
+    p.pop_round_clip();
+}
+
+/// p553: the bar's black, as in macOS 27's Search or Ask (measured in the video): 0.95 at the top easing almost
+/// straight down to 0.50 at the bottom, so the bar never turns clear; Siri's card (`card` 1) keeps its own fall.
+fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
+    const APPLE: [(f32, f32); 9] = [
+        (0.0, 0.96),
+        (0.02, 0.95),
+        (0.16, 0.90),
+        (0.30, 0.84),
+        (0.44, 0.79),
+        (0.57, 0.73),
+        (0.71, 0.66),
+        (0.85, 0.59),
+        (1.0, 0.50),
+    ];
+    let soft = black_soft(0.97, 0.10, 0.96, floor);
+    let at = |u: f32, st: &[(f32, f32)]| -> f32 {
+        for w in st.windows(2) {
+            if u <= w[1].0 {
+                let t = ((u - w[0].0) / (w[1].0 - w[0].0).max(1e-4)).clamp(0.0, 1.0);
+                return w[0].1 + (w[1].1 - w[0].1) * t;
+            }
+        }
+        st[st.len() - 1].1
+    };
+    let soft_a: Vec<(f32, f32)> = soft.iter().map(|s| (s.0, s.1.a)).collect();
+    let c = card.clamp(0.0, 1.0);
+    let mut out = [(0.0, Color::black(0.0)); 18];
+    for (i, o) in out.iter_mut().enumerate() {
+        let u = i as f32 / 17.0;
+        let v = at(u, &APPLE) * (1.0 - c) + at(u, &soft_a) * c;
+        *o = (u, Color::rgba(0.0, 0.0, 0.0, v));
     }
+    out
 }
 
 fn lit_rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
@@ -7050,6 +7110,18 @@ impl Launcher {
     pub(super) fn sp_down(&mut self, lp: LPARAM) {
         let (x, y) = self.pt(lp);
         self.sp.press = None;
+        // p553: a press in the room left round the glass for its shadow (on nothing) puts the launcher away, like a click
+        // anywhere else
+        let (hx, hy, hw, hh) = SP_HIT.with(|h| h.get());
+        if hw > 0.0
+            && !(x >= hx - 14.0 && x <= hx + hw + 14.0 && y >= hy - 14.0 && y <= hy + hh + 14.0)
+            && self.pick.is_none()
+            && !self.sp.dlg_recent()
+            && GRAB_DRAG.with(|g| g.get()).is_none()
+        {
+            self.hide();
+            return;
+        }
         // the card's grabber: pressing it starts a pull down (a click on it alone does nothing)
         if self.sp.phase == Phase::Siri && grab_hit(x, y) {
             GRAB_DRAG.with(|g| g.set(Some((y, 0.0))));
@@ -7467,10 +7539,13 @@ impl Launcher {
         }
         let under = if self.sp.voice.is_some() { 330.0 } else { 120.0 };
         r = r.union(&Rect::new(cx - under * 0.5, s.top + s.h, under, 46.0));
-        let l = (((ex() + r.x) * sc).floor() as i32 - 14).max(0);
-        let t = ((r.y * sc).floor() as i32 - 14).max(0);
-        let rt = (((ex() + r.right()) * sc).ceil() as i32 + 14).min(wpx);
-        let b = ((r.bottom() * sc).ceil() as i32 + 14).min(hpx);
+        // p553: room round the glass for its soft shadow (wider at the sides, the most below)
+        SP_HIT.with(|h| h.set((r.x, r.y, r.w, r.h)));
+        let (ps, pt, pb) = (((28.0 * sc) as i32).max(14), ((16.0 * sc) as i32).max(14), ((40.0 * sc) as i32).max(14));
+        let l = (((ex() + r.x) * sc).floor() as i32 - ps).max(0);
+        let t = ((r.y * sc).floor() as i32 - pt).max(0);
+        let rt = (((ex() + r.right()) * sc).ceil() as i32 + ps).min(wpx);
+        let b = ((r.bottom() * sc).ceil() as i32 + pb).min(hpx);
         // the shape changes smoothly: only renew the region when it moved a few pixels
         let (ol, ot, or, ob) = self.sp.reg;
         if (l - ol).abs() < 6 && (t - ot).abs() < 6 && (rt - or).abs() < 6 && (b - ob).abs() < 6 && ol >= 0 {
@@ -7874,7 +7949,7 @@ impl Launcher {
                 } else {
                     p.push_scale(pgrow, pr.cx(), pr.y + 6.0)
                 };
-                soft_shadow(&mut p, pr, pan_r, self.cfg.glass_shadow, light_bg);
+                soft_shadow(&mut p, pr, pan_r, self.cfg.glass_shadow, light_bg, None);
                 pane(&mut p, g_img, g_whole, g_native, pr, pan_r, 0.06);
                 // black under the pill, clearing toward the bottom: the panel comes out of the pill and blurs
                 // as it goes down
@@ -7884,7 +7959,8 @@ impl Launcher {
                     let lite = 1.0 - glass_k(self.cfg.blur_panel);
                     // iOS 27's results glass: clearly darker at the top, easing lighter toward the bottom
                     // (macOS 27's results: an even, soft grey glass, a little darker at the top)
-                    let mut st = black_fade(0.42, 0.04, BLACK_END, 0.16 + 0.12 * light_bg);
+                    // p553: as in the video: 0.50 at the top easing to about 0.20 at the bottom (at the default slider)
+                    let mut st = black_fade(0.50, 0.04, 0.96, 0.26 + 0.08 * light_bg);
                     for s in st.iter_mut() {
                         // the slider clears the lower part (at zero the bottom is clear)
                         let k = s.0 * s.0 * (3.0 - 2.0 * s.0);
@@ -8156,7 +8232,9 @@ impl Launcher {
             }
 
             // -- the pill, the capsule and the card are one shape ------------------------------------------
-            soft_shadow(&mut p, shape, shape_r, self.cfg.glass_shadow * (1.0 - orb_raw), light_bg);
+            // (p553: the bar's shadow falls in the gap, never over the results)
+            let hole = if lh > 8.0 && panel != Panel::None { Some((pr, pan_r)) } else { None };
+            soft_shadow(&mut p, shape, shape_r, self.cfg.glass_shadow * (1.0 - orb_raw), light_bg, hole);
             pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12);
             // (the buttons that are lenses are cut out of the black, so their own glass shows through)
             let holes: Vec<(Rect, f32)> = lens.iter().filter(|l| l.2).map(|l| (l.0, l.1)).collect();
@@ -8177,7 +8255,8 @@ impl Launcher {
                 let wk = self.sp.a_work.clamp(0.0, 1.0);
                 let a0 = p.alpha;
                 p.alpha = a0 * (1.0 - wk);
-                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &black_soft(0.97, 0.10, 0.96, floor));
+                // p553: Apple's bar: 0.95 easing to 0.50 at the bottom (Siri's card keeps its own fall)
+                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &bar_fade(card_t, floor));
                 if wk > 0.001 {
                     p.alpha = a0 * wk;
                     p.fill_geometry_hgrad(
@@ -8197,7 +8276,8 @@ impl Launcher {
                 // never reads as black over a dark screen
                 let frost = (1.0 - card_t) * (1.0 - orb_raw) * (1.0 - 0.65 * light_bg);
                 if frost > 0.01 {
-                    p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &frost_fade(0.17 * frost));
+                    // (p553: the video's bar has almost no frost)
+                    p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &frost_fade(0.03 * frost));
                 }
             }
             // (a thin, sharp, very dim edge round the launcher)
