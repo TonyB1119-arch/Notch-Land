@@ -4519,7 +4519,8 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
     let exc = exc.clamp(0.0, 1.0);
     // where the dark glass ends (a touch under the middle), and the ribbon's size and motion
     let hz = 0.02;
-    let ext = 0.52 + 0.14 * q + 0.30 * over;
+    // p557: the light reaches the ball's edges (it used to stop about halfway)
+    let ext = 1.10 + 0.08 * over;
     let rise = 0.06 + 0.26 * q + 0.30 * over;
     let thick = 0.040 + 0.025 * q + 0.10 * over;
     let dl = 0.075 + 0.035 * q + 0.12 * over;
@@ -4532,7 +4533,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
     for (x, cl) in cols.iter_mut().enumerate().take(n) {
         let u = un(x);
         let a = u / ext;
-        let env = (1.0 - a * a).max(0.0);
+        let env = (1.0 - a * a).max(0.0).sqrt();
         if env <= 0.0 {
             continue;
         }
@@ -4644,7 +4645,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
                 *lc += hl;
             }
             // its glow: a wide soft cloud over it (in the dark glass) and a softer one under it (in the clear)
-            let gx = u / (0.42 + 0.25 * q);
+            let gx = u / (0.62 + 0.20 * q);
             let up = (c1 - v).max(0.0) / (0.30 + 0.12 * q);
             let dn = (v - c1).max(0.0) / (0.42 + 0.10 * q);
             let gu = glow_up * (-(gx * gx) - up * up).exp() * (0.3 + 0.7 * above) * (1.0 - ss(c1, c1 + 0.22, v));
@@ -8250,15 +8251,17 @@ impl Launcher {
                 p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &bar_fade(card_t, floor));
                 if wk > 0.001 {
                     p.alpha = a0 * wk;
+                    // p557: the thinking pill is liquid glass: a light tint (darkest behind the dots) lets the live,
+                    // blurred glass under it show, like the rest of the launcher
                     p.fill_geometry_hgrad(
                         &g,
                         shape.x,
                         shape.right(),
                         &[
-                            (0.0, Color::black(0.93)),
-                            (0.5, Color::black(0.91)),
-                            (0.8, Color::black(0.86)),
-                            (1.0, Color::black(0.80)),
+                            (0.0, Color::black(0.62)),
+                            (0.35, Color::black(0.52)),
+                            (0.7, Color::black(0.45)),
+                            (1.0, Color::black(0.40)),
                         ],
                     );
                 }
