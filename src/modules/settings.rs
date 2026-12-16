@@ -1983,7 +1983,7 @@ impl Settings {
         toggle_row(
             ui,
             dock_row(body, 44, page),
-            "Launcher glass: light (2 px blur, refraction and rich colour; off: the blur as it is)",
+            "Launcher glass: light (half the blur, refraction and rich colour; the glass blur slider scales it)",
             self.cfg.launcher.glass_light,
             "launcher",
             "glass_light",

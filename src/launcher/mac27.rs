@@ -149,7 +149,7 @@ const PANEL_GAP: f32 = 8.0;
 const REVEAL_EDGE: f32 = 96.0;
 /// The row of chips at the top of the results (what to show).
 const CHIP_H: f32 = 38.0;
-const PANEL_R: f32 = 21.0;
+const PANEL_R: f32 = 24.0;
 /// The small capsule shown while the answer is on its way.
 const WORK_H: f32 = 52.0;
 /// The assistant card: where its top edge is, and how short and how tall it gets.
@@ -4139,8 +4139,9 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
     if k <= 0.01 || r.w < 8.0 || r.h < 8.0 {
         return;
     }
-    let a = (k * (0.50 + 0.22 * (1.0 - light_bg))).min(1.0);
-    let big = r.expand(64.0);
+    // (p554: Apple's ~0.34 at the lower edge over a mid background, a little lighter over a light one)
+    let a = (k * (0.52 + 0.16 * (1.0 - light_bg))).min(1.0);
+    let big = r.expand(72.0);
     let Some(g) = p.path(|b| {
         b.rounded_rect(big, 0.0, true);
         b.smooth_rounded_rect_ccw(r, rad);
@@ -4152,19 +4153,12 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
     }) else {
         return;
     };
-    // the shadow's own shape: inside the glass, low and narrow, so it shows mostly below and a little at the sides
-    let (side, top) = ((r.w * 0.3).min(10.0), (r.h * 0.4).min(24.0));
-    let s = Rect::new(r.x + side, r.y + top, r.w - 2.0 * side, (r.h - top - 4.0).max(2.0));
-    let z = 1.6;
-    let (cx, cy) = (s.cx(), s.y + s.h * 0.5);
+    // p554: the shadow's own shape: inside the glass, its bottom just above the glass's, its sides well in and its top
+    // half way down, so the long soft fall shows mostly below, a little at the sides and barely above (never squeezed)
+    let (side, top) = ((r.w * 0.3).min(19.0), (r.h * 0.5).min(34.0));
+    let s = Rect::new(r.x + side, r.y + top, (r.w - 2.0 * side).max(2.0), (r.h - top - 2.0).max(2.0));
     p.push_geo_clip(&g, big);
-    let prev = p.push_scale(z, cx, cy);
-    p.shadow(
-        Rect::new(cx - s.w / (2.0 * z), cy - s.h / (2.0 * z), s.w / z, s.h / z),
-        (rad - side * 0.5).max(4.0) / z,
-        a,
-    );
-    p.pop_local(prev);
+    p.shadow_wide(s, a);
     p.pop_round_clip();
 }
 
@@ -7541,7 +7535,7 @@ impl Launcher {
         r = r.union(&Rect::new(cx - under * 0.5, s.top + s.h, under, 46.0));
         // p553: room round the glass for its soft shadow (wider at the sides, the most below)
         SP_HIT.with(|h| h.set((r.x, r.y, r.w, r.h)));
-        let (ps, pt, pb) = (((28.0 * sc) as i32).max(14), ((16.0 * sc) as i32).max(14), ((40.0 * sc) as i32).max(14));
+        let (ps, pt, pb) = (((34.0 * sc) as i32).max(14), ((16.0 * sc) as i32).max(14), ((50.0 * sc) as i32).max(14));
         let l = (((ex() + r.x) * sc).floor() as i32 - ps).max(0);
         let t = ((r.y * sc).floor() as i32 - pt).max(0);
         let rt = (((ex() + r.right()) * sc).ceil() as i32 + ps).min(wpx);
@@ -7656,7 +7650,8 @@ impl Launcher {
         let shape = Rect::new(shape.x, shape.y, shape.w, (shape.h + grab_pull).max(1.0));
         // while it listens the pill is an orb: 0 - 1
         let orb_raw = if self.sp.phase == Phase::Find { self.sp.mk.clamp(0.0, 1.0) } else { 0.0 };
-        let shape_r = (shape.h * 0.5).min(30.0 + (orb_d() * 0.5 + 7.0 - 30.0).max(14.0) * orb_raw);
+        // (p554: a true capsule, its ends fully round, as in macOS 27)
+        let shape_r = (shape.h * 0.5).min(34.0 + (orb_d() * 0.5 + 7.0 - 34.0).max(14.0) * orb_raw);
         let card_t = ((shape.h - PH - q_extra()) / 70.0).clamp(0.0, 1.0);
         let lh = self.sp.sh.max(0.0);
         let pr = Rect::new(cx - pw() * 0.5, shape.bottom() + PANEL_GAP, pw(), lh);
@@ -7793,6 +7788,8 @@ impl Launcher {
                     styles.push(6);
                 }
             }
+            // (p554: no bright rim on the bar and the results, as in macOS 27)
+            self.host.set_no_rim(true);
             self.host.set_glass_styles(&styles);
             crate::glasscap::set_probe(self.hwnd.0 as isize);
             self.host.set_glass(&glass);
@@ -8221,11 +8218,7 @@ impl Launcher {
                 p.alpha = base * (lh / 40.0).clamp(0.0, 1.0);
                 p.pop_clip();
                 // (a thin, sharp, very dim edge round the results)
-                if crate::menubar::thick_glass() {
-                    crate::menubar::thick_rim(&p, pr, pan_r);
-                } else {
-                    p.stroke_rounded(pr.inset(0.5), (pan_r - 0.5).max(0.0), 1.0, Color::white(0.07));
-                }
+                // (p554: no edge round the results, as in macOS 27)
 
                 p.pop_local(pscale);
                 p.alpha = base_outer;
@@ -8281,11 +8274,7 @@ impl Launcher {
                 }
             }
             // (a thin, sharp, very dim edge round the launcher)
-            if crate::menubar::thick_glass() {
-                crate::menubar::thick_rim(&p, shape, shape_r);
-            } else {
-                p.stroke_rounded(shape.inset(0.5), (shape_r - 0.5).max(0.0), 1.0, Color::white(0.07));
-            }
+            // (p554: no edge round the bar, as in macOS 27)
             // (no light line under the glass: its edge stays clean)
 
             if orb_raw > 0.02 {

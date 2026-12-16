@@ -2151,7 +2151,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // and the buttons 8, the launcher's own blur 8 to 15 along its slider)
     let blur_px = if gap {
         GAP_BLUR
-    } else if light {
+    } else if light && !matches!(k4, 4 | 5 | 7) {
         2.0
     } else if cc {
         f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed))
@@ -2160,11 +2160,9 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     } else if cover {
         // (the launcher's glass blurs strongly and smoothly, as in macOS 27)
         let lb = ((key[5] % 10_000) as f32 / 100.0).clamp(0.0, 1.0);
-        if bottom {
-            14.0 + 10.0 * lb
-        } else {
-            8.0 + 7.0 * lb
-        }
+        // p554: the launcher's light glass blurs half as much (not a bare 2 px), so the glass blur slider shows on it
+        let half = if light { 0.5 } else { 1.0 };
+        half * if bottom { 14.0 + 10.0 * lb } else { 8.0 + 7.0 * lb }
     } else if twist {
         12.0
     } else {

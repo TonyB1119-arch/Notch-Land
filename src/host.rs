@@ -706,6 +706,20 @@ impl Host {
     /// end of the list are hidden. The top bar uses them for its panels.
     /// How the pieces of glass of the next `set_glass` bend, by their place in its list (0 the usual way, 2 like
     /// Apple's Control Center buttons); pieces past the end bend the usual way.
+    /// p554: this window's big glass (not its buttons' lenses) has no bright rim.
+    pub fn set_no_rim(&self, on: bool) {
+        let key = self._root.as_raw() as usize;
+        let mut v = NO_RIM.lock().unwrap_or_else(|p| p.into_inner());
+        let at = v.iter().position(|k| *k == key);
+        match (on, at) {
+            (true, None) => v.push(key),
+            (false, Some(i)) => {
+                v.swap_remove(i);
+            }
+            _ => {}
+        }
+    }
+
     pub fn set_glass_styles(&mut self, styles: &[u8]) {
         self.styles.clear();
         self.styles.extend_from_slice(styles);
@@ -1339,6 +1353,9 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
 /// way, 2 like Apple's Control Center buttons). Made the first time it is needed; only touched when the shape, the
 /// opacity, the strength or the style changed (or the capture has to start again).
 #[allow(clippy::too_many_arguments)]
+/// p554: windows whose big glass has no bright rim (the launcher: Apple's search bar and results have none)
+static NO_RIM: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
 fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, rad: f32, op: f32, amt: f32, style: u8) {
     // ("Liquid glass" off: only the desktop widgets keep their live glass; the rest is plain blur)
     let want = amt > 0.001 && op > 0.002 && r.w > 8.0 && r.h > 8.0 && crate::glasscap::glass_allowed(key);
@@ -1402,7 +1419,9 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let _ = sv.SetOpacity(op);
     crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
     // (the gaps' blur has no bright rim: only the buttons have one)
-    let rim_on = style & 15 != 10;
+    let rim_on = style & 15 != 10
+        && !(matches!(style & 15, 0 | 2 | 4 | 5 | 7)
+            && NO_RIM.lock().unwrap_or_else(|p| p.into_inner()).contains(&key));
     if !rim_on {
         let _ = sv.SetIsVisible(false);
     }

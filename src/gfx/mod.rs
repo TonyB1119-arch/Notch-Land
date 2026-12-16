@@ -299,6 +299,8 @@ pub struct Res {
     shadow: Option<ID2D1Bitmap1>,
     /// The same shadow with squircle corners (the Alcove notch's shape).
     shadow_sq: Option<ID2D1Bitmap1>,
+    /// p554: a wide, soft shadow (the launcher's), filled inside
+    shadow_wide: Option<ID2D1Bitmap1>,
     /// Tessellated shapes kept on the GPU (see `Painter::fill_cached`).
     realizations: std::cell::RefCell<HashMap<RKey, (ID2D1GeometryRealization, u64)>>,
     /// Glass rims worked out once per corner (see `Painter::glass_rim`): the picture, its size, where its middle is,
@@ -405,6 +407,7 @@ impl Res {
                 tnum,
                 shadow: None,
                 shadow_sq: None,
+                shadow_wide: None,
                 realizations: std::cell::RefCell::new(HashMap::new()),
                 bevels: std::cell::RefCell::new(HashMap::new()),
                 frost: None,
@@ -1391,6 +1394,44 @@ impl<'a> Painter<'a> {
         // destination corner scales with the current corner radius
         let dst_corner = (radius.max(1.0) + SHADOW_B).min(r.w * 0.5 + SHADOW_B).min(r.h * 0.5 + SHADOW_B);
         let outer = r.expand(SHADOW_B);
+        let xs_d = [outer.x, outer.x + dst_corner, outer.right() - dst_corner, outer.right()];
+        let ys_d = [outer.y, outer.y + dst_corner, outer.bottom() - dst_corner, outer.bottom()];
+        let xs_s = [0.0, src_corner, size - src_corner, size];
+        for i in 0..3 {
+            for j in 0..3 {
+                let d = D2D_RECT_F { left: xs_d[i], top: ys_d[j], right: xs_d[i + 1], bottom: ys_d[j + 1] };
+                if d.right <= d.left || d.bottom <= d.top {
+                    continue;
+                }
+                let s = D2D_RECT_F { left: xs_s[i], top: xs_s[j], right: xs_s[i + 1], bottom: xs_s[j + 1] };
+                unsafe {
+                    self.dc.DrawBitmap(
+                        bmp,
+                        Some(&d),
+                        opacity * self.alpha,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(&s),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// p554: a wide, soft shadow of the rounded rect `r` (filled inside: draw it where the inside is covered or clipped
+    /// away). Its own picture, so the fall is never squeezed: `WIDE_B` long whatever the size.
+    pub fn shadow_wide(&mut self, r: Rect, opacity: f32) {
+        if opacity * self.alpha <= 0.002 || r.w <= 1.0 || r.h <= 1.0 {
+            return;
+        }
+        if self.res.shadow_wide.is_none() {
+            self.res.shadow_wide = make_wide_shadow(&self.res.dc);
+        }
+        let Some(bmp) = &self.res.shadow_wide else { return };
+        let src_corner = WIDE_R + WIDE_B;
+        let size = 2.0 * src_corner + 2.0;
+        let dst_corner = src_corner.min(r.w * 0.5 + WIDE_B).min(r.h * 0.5 + WIDE_B);
+        let outer = r.expand(WIDE_B);
         let xs_d = [outer.x, outer.x + dst_corner, outer.right() - dst_corner, outer.right()];
         let ys_d = [outer.y, outer.y + dst_corner, outer.bottom() - dst_corner, outer.bottom()];
         let xs_s = [0.0, src_corner, size - src_corner, size];
@@ -2767,6 +2808,45 @@ const SHADOW_SCALE: f32 = 2.0; // bitmap pixels per DIP
 
 /// Black gaussian falloff *outside* a rounded rect; transparent inside, so
 /// it never darkens translucent glass drawn on top.
+/// p554: the wide shadow's corner radius and fall (DIPs; its picture is one pixel per DIP).
+const WIDE_R: f32 = 8.0;
+const WIDE_B: f32 = 48.0;
+
+/// p554: the wide shadow's picture: a rounded rect, filled, with a long Gaussian fall outside it.
+fn make_wide_shadow(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
+    let corner = WIDE_R + WIDE_B;
+    let n = (2.0 * corner + 2.0) as usize;
+    let c = n as f32 * 0.5;
+    let half = c - WIDE_B;
+    let sigma = WIDE_B / 2.6;
+    let mut px = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let qx = ((x as f32 + 0.5 - c).abs() - (half - WIDE_R)).max(0.0);
+            let qy = ((y as f32 + 0.5 - c).abs() - (half - WIDE_R)).max(0.0);
+            let d = (qx * qx + qy * qy).sqrt() - WIDE_R;
+            let a = if d <= 0.0 { 1.0 } else { (-0.5 * (d / sigma).powi(2)).exp() };
+            px[(y * n + x) * 4 + 3] = (a * 255.0).round() as u8; // premultiplied black
+        }
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe {
+        dc.CreateBitmap(
+            D2D_SIZE_U { width: n as u32, height: n as u32 },
+            Some(px.as_ptr() as *const _),
+            (n * 4) as u32,
+            &props,
+        )
+        .ok()
+    }
+}
+
 fn make_shadow_bitmap(dc: &ID2D1DeviceContext, corner_n: f32) -> Option<ID2D1Bitmap1> {
     let corner = (SHADOW_R + SHADOW_B) * SHADOW_SCALE;
     let n = (2.0 * corner + 2.0) as usize;
