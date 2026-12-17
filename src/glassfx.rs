@@ -31,18 +31,26 @@ Texture2D InputTexture2 : register(t2);
 SamplerState InputSampler2 : register(s2);
 Texture2D InputTexture3 : register(t3);
 SamplerState InputSampler3 : register(s3);
-cbuffer constants : register(b0) { float4 scales; };
+cbuffer constants : register(b0) { float4 scales; float4 m0; float4 m1; float4 m2; float4 m3; float4 m4; };
 
+// p560: the colour too: the glass's colour (richer colours, and its tint) is worked out here instead of in a pass of its
+// own, the same sum Direct2D's colour matrix does, on the colours without their transparency, then put back.
+float4 look(float4 p)
+{
+    float3 s = p.rgb / max(p.a, 0.00001);
+    float4 o = saturate(s.r * m0 + s.g * m1 + s.b * m2 + p.a * m3 + m4);
+    return float4(o.rgb * o.a, o.a);
+}
 float4 main(float4 pos : SV_POSITION, float4 scene : SCENE_POSITION, float4 uv0 : TEXCOORD0, float4 uv1 : TEXCOORD1,
             float4 uv2 : TEXCOORD2, float4 uv3 : TEXCOORD3) : SV_Target
 {
     float2 off = InputTexture1.Sample(InputSampler1, uv1.xy).rg - 0.5;
-    float4 r = InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.x * uv0.zw);
+    float4 r = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.x * uv0.zw));
     float4 bent = r;
     [branch] if (scales.w < 0.5)
     {
-        float4 g = InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.y * uv0.zw);
-        float4 b = InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.z * uv0.zw);
+        float4 g = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.y * uv0.zw));
+        float4 b = look(InputTexture0.Sample(InputSampler0, uv0.xy + off * scales.z * uv0.zw));
         bent = float4(r.r, g.g, b.b, (r.a + g.a + b.a) / 3.0);
     }
     float4 f = InputTexture2.Sample(InputSampler2, uv2.xy);
@@ -66,6 +74,10 @@ const XML: &str = "<?xml version='1.0'?>\
 <Property name='Scales' type='vector4'>\
 <Property name='DisplayName' type='string' value='Scales'/>\
 <Property name='Default' type='vector4' value='(0.0, 0.0, 0.0, 1.0)'/>\
+</Property>\
+<Property name='Look' type='matrix5x4'>\
+<Property name='DisplayName' type='string' value='Look'/>\
+<Property name='Default' type='matrix5x4' value='(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0)'/>\
 </Property>\
 </Effect>";
 
@@ -109,6 +121,8 @@ fn bytecode() -> Option<&'static [u8]> {
 struct GlassFx {
     info: RefCell<Option<ID2D1DrawInfo>>,
     scales: Cell<[f32; 4]>,
+    /// p560: the glass's colour (Direct2D's colour matrix: 5 rows of 4)
+    look: Cell<[f32; 20]>,
 }
 
 impl GlassFx {
@@ -132,7 +146,8 @@ impl ID2D1EffectImpl_Impl for GlassFx_Impl {
     }
     fn PrepareForRender(&self, _change: D2D1_CHANGE_TYPE) -> Result<()> {
         let s = self.scales.get();
-        let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // (p560: then the colour)
+        let bytes: Vec<u8> = s.iter().chain(self.look.get().iter()).flat_map(|v| v.to_le_bytes()).collect();
         match self.info.borrow().as_ref() {
             Some(i) => unsafe { i.SetPixelShaderConstantBuffer(&bytes) },
             None => Ok(()),
@@ -218,8 +233,50 @@ impl ID2D1DrawTransform_Impl for GlassFx_Impl {
 }
 
 unsafe extern "system" fn create(out: windows::core::OutRef<IUnknown>) -> HRESULT {
-    let fx: IUnknown = GlassFx { info: RefCell::new(None), scales: Cell::new([0.0, 0.0, 0.0, 1.0]) }.into();
+    let fx: IUnknown =
+        GlassFx { info: RefCell::new(None), scales: Cell::new([0.0, 0.0, 0.0, 1.0]), look: Cell::new(LOOK_PLAIN) }
+            .into();
     out.write(Some(fx)).into()
+}
+
+/// p560: the colour as it comes (no change).
+const LOOK_PLAIN: [f32; 20] =
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+
+unsafe extern "system" fn set_look(effect: Ref<IUnknown>, data: *const u8, size: u32) -> HRESULT {
+    if data.is_null() || size != 80 {
+        return E_INVALIDARG;
+    }
+    let Ok(fx) = effect.ok() else { return E_INVALIDARG };
+    let Ok(imp) = fx.cast::<ID2D1EffectImpl>() else { return E_INVALIDARG };
+    let this: &GlassFx = unsafe { windows::core::AsImpl::<GlassFx>::as_impl(&imp) };
+    let mut v = [0f32; 20];
+    for (i, c) in v.iter_mut().enumerate() {
+        let b = unsafe { std::slice::from_raw_parts(data.add(i * 4), 4) };
+        *c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    this.look.set(v);
+    HRESULT(0)
+}
+
+unsafe extern "system" fn get_look(effect: Ref<IUnknown>, data: *mut u8, size: u32, actual: *mut u32) -> HRESULT {
+    if !actual.is_null() {
+        unsafe { *actual = 80 };
+    }
+    if data.is_null() {
+        return HRESULT(0);
+    }
+    if size < 80 {
+        return E_INVALIDARG;
+    }
+    let Ok(fx) = effect.ok() else { return E_INVALIDARG };
+    let Ok(imp) = fx.cast::<ID2D1EffectImpl>() else { return E_INVALIDARG };
+    let this: &GlassFx = unsafe { windows::core::AsImpl::<GlassFx>::as_impl(&imp) };
+    for (i, c) in this.look.get().iter().enumerate() {
+        let b = c.to_le_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), data.add(i * 4), 4) };
+    }
+    HRESULT(0)
 }
 
 unsafe extern "system" fn set_scales(effect: Ref<IUnknown>, data: *const u8, size: u32) -> HRESULT {
@@ -263,11 +320,19 @@ pub fn make(factory: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<ID2D1Eff
     bytecode()?;
     unsafe {
         let xml: Vec<u16> = XML.encode_utf16().chain(std::iter::once(0)).collect();
-        let bindings = [D2D1_PROPERTY_BINDING {
-            propertyName: w!("Scales"),
-            setFunction: Some(set_scales),
-            getFunction: Some(get_scales),
-        }];
+        let bindings = [
+            D2D1_PROPERTY_BINDING {
+                propertyName: w!("Scales"),
+                setFunction: Some(set_scales),
+                getFunction: Some(get_scales),
+            },
+            // p560: the colour too
+            D2D1_PROPERTY_BINDING {
+                propertyName: w!("Look"),
+                setFunction: Some(set_look),
+                getFunction: Some(get_look),
+            },
+        ];
         if let Err(e) = factory.RegisterEffectFromString(
             &CLSID_GLASSFX,
             windows::core::PCWSTR(xml.as_ptr()),
@@ -279,13 +344,22 @@ pub fn make(factory: &ID2D1Factory1, dc: &ID2D1DeviceContext) -> Option<ID2D1Eff
         }
         match dc.CreateEffect(&CLSID_GLASSFX) {
             Ok(e) => {
-                crate::log!("glass shader: ready (the glass is drawn in one pass)");
+                crate::log!("glass shader: ready (the glass and its colour are drawn in one pass)");
                 Some(e)
             }
             Err(e) => {
                 crate::log!("glass shader: could not be made ({e})");
                 None
             }
+        }
+    }
+}
+
+/// p560: sets the glass's colour (the 20 numbers of Direct2D's colour matrix, as bytes).
+pub fn set_look_on(fx: &ID2D1Effect, look: &[u8]) {
+    if look.len() == 80 {
+        unsafe {
+            let _ = fx.SetValue(1, D2D1_PROPERTY_TYPE_MATRIX_5X4, look);
         }
     }
 }

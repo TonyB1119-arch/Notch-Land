@@ -144,6 +144,10 @@ struct Gpu {
     out: ID2D1Image,
     /// The one-pass shader and its picture (None when this PC cannot make it: Direct2D's own effects are used).
     one: Option<(ID2D1Effect, ID2D1Image)>,
+    /// p560: the frost, an empty picture in its place for glass without it, and which of the two is set now.
+    frost_img: ID2D1Image,
+    no_frost: ID2D1Image,
+    frost_in: Cell<bool>,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
     target: ID2D1Bitmap1,
@@ -1172,6 +1176,8 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         }
         set_enum(&sat, 1, 2)?;
         sat.SetInput(0, &blurred, true);
+        // (p560: the one-pass shader works out the colour itself, from the picture before it)
+        let plain_blur = blurred.clone();
         let blurred = output(&sat)?;
         let sum = dc.CreateEffect(&CLSID_D2D1Composite)?;
         sum.SetInputCount(3)?;
@@ -1206,10 +1212,19 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         let out = output(&fade)?;
         // (the one-pass shader: the same picture from one small program on the graphics card, when this PC can make it)
         let one = crate::glassfx::make(&d2d, &dc).and_then(|fx| {
-            fx.SetInput(0, &blurred, true);
+            fx.SetInput(0, &plain_blur, true);
             fx.SetInput(2, &frost_img, true);
             output(&fx).ok().map(|o| (fx, o))
         });
+        // p560: an empty picture, for glass without the frost (its whole making is skipped)
+        let no_frost: ID2D1Image = dc
+            .CreateBitmap(
+                D2D_SIZE_U { width: 1, height: 1 },
+                Some([0u8; 4].as_ptr() as *const _),
+                4,
+                &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE),
+            )?
+            .cast()?;
         // an empty first frame, so nothing old shows before the first capture
         let buf: IDXGISurface = swapchain.GetBuffer(0)?;
         let target = dc.CreateBitmapFromDxgiSurface(
@@ -1248,6 +1263,9 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 lum,
                 out,
                 one,
+                frost_img,
+                no_frost,
+                frost_in: Cell::new(true),
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
@@ -2048,7 +2066,22 @@ fn draw_in(
                 let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
                 // (the light blur under a fading piece is never stronger than the piece's own)
                 let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
-                let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat, m_hue, m_k));
+                let look = look_bytes(m_sat, m_hue, m_k);
+                let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look);
+                // p560: the one-pass shader works out the colour itself
+                if let Some((fx, _)) = gpu.one.as_ref() {
+                    crate::glassfx::set_look_on(fx, &look);
+                }
+                // p560: glass without the frost skips its whole making (it came out empty)
+                let want = m_frost > 0.5;
+                if gpu.frost_in.get() != want {
+                    let src = if want { &gpu.frost_img } else { &gpu.no_frost };
+                    gpu.frosted.SetInput(1, src, true);
+                    if let Some((fx, _)) = gpu.one.as_ref() {
+                        fx.SetInput(2, src, true);
+                    }
+                    gpu.frost_in.set(want);
+                }
                 let mk = mat_factor(m_op);
                 for (ch, b) in gpu.bends.iter().enumerate() {
                     // (lighter mode: the one bend takes the middle colour's strength)
