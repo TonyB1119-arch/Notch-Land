@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_NEXT, VK_PRIOR,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_END,
+    VK_ESCAPE, VK_NEXT, VK_PRIOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
@@ -52,6 +53,12 @@ const PIC_H: f32 = 104.0;
 /// p561: the side list: the window's width with it, and the list's own width (in dips).
 const SPLIT_W: f32 = 940.0;
 const SIDE_W: f32 = 372.0;
+/// p563: the side list's narrowest and widest (dragged by its edge), and how long it takes to slide in or out.
+const SIDE_MIN: f32 = 250.0;
+const SIDE_MAX: f32 = 560.0;
+const SIDE_S: f32 = 0.22;
+/// (Windows' "the pointer left the window", not in the windows crate's list)
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// One question and its answer.
 struct Turn {
@@ -89,6 +96,8 @@ struct Hot {
     side_rows: Vec<(Rect, usize)>,
     side_dels: Vec<(Rect, usize)>,
     side_search: Option<Rect>,
+    /// p563: the side list's button (puts it away, or brings it back).
+    side_toggle: Option<Rect>,
 }
 
 struct Win {
@@ -129,12 +138,27 @@ struct Win {
     side_max: f32,
     side_q: String,
     side_search: bool,
+    /// p563: the side list: its width, whether it is put away (and how far in it is, 0 - 1), whether it peeks in over
+    /// the chat while the pointer is at the left edge (and how far), its edge being dragged (and the pointer on it),
+    /// the last frame's time, quick frames while it slides, and whether the pointer's leaving is watched.
+    side_w: f32,
+    side_hide: bool,
+    side_open: f32,
+    peek_on: bool,
+    peek: f32,
+    side_drag: bool,
+    div_hot: bool,
+    side_at: Option<Instant>,
+    side_quick: bool,
+    tracking: bool,
 }
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
     /// The chat that was open last (a closed window opens again with it), and its saved chat.
     static KEPT: RefCell<(u64, Vec<(String, String)>)> = const { RefCell::new((0, Vec::new())) };
+    /// p563: the side list's width and whether it was put away (kept while the app runs).
+    static SIDE_PREF: std::cell::Cell<(f32, bool)> = const { std::cell::Cell::new((SIDE_W, false)) };
 }
 
 thread_local! {
@@ -261,6 +285,16 @@ pub fn open(
         side_max: 0.0,
         side_q: String::new(),
         side_search: false,
+        side_w: SIDE_PREF.with(|c| c.get().0),
+        side_hide: SIDE_PREF.with(|c| c.get().1),
+        side_open: if SIDE_PREF.with(|c| c.get().1) { 0.0 } else { 1.0 },
+        peek_on: false,
+        peek: 0.0,
+        side_drag: false,
+        div_hot: false,
+        side_at: None,
+        side_quick: false,
+        tracking: false,
     };
     if chats {
         win.show_list();
@@ -406,15 +440,45 @@ impl Win {
                     self.hot.back,
                     self.hot.compose,
                     self.hot.side_search,
+                    self.hot.side_toggle,
                 ]
                 .iter()
                 .flatten()
                 .any(|r| r.contains(x, y));
+                // p563: the side list's edge (dragged to size it), and the side list while it peeks in, are the window's
+                // own (not the handle)
+                let side = self.near_div(x, y) || (self.peek_on && x < self.side_w);
                 // the header is a handle: Windows moves the window itself
-                (Some(LRESULT(if y < HEAD && !on_button { 2 } else { 1 })), false)
+                (Some(LRESULT(if y < HEAD && !on_button && !side { 2 } else { 1 })), false)
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.pt(lp);
+                // p563: the end of dragging the side list's edge
+                if self.side_drag {
+                    self.side_drag = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    SIDE_PREF.with(|c| c.set((self.side_w, self.side_hide)));
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
+                // p563: the side list's button puts it away, or brings it back (from where it peeks in, if it does)
+                if self.split && self.hot.side_toggle.is_some_and(|r| r.contains(x, y)) {
+                    super::btn_fire("s-side");
+                    self.side_hide = !self.side_hide;
+                    if !self.side_hide {
+                        self.side_open = self.side_open.max(self.peek);
+                    }
+                    self.peek_on = false;
+                    self.peek = 0.0;
+                    self.side_search = false;
+                    self.side_q.clear();
+                    SIDE_PREF.with(|c| c.set((self.side_w, self.side_hide)));
+                    self.kick();
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 if S_SCREEN_BTN.with(|b| b.get()).is_some_and(|r| r.contains(x, y)) {
                     let mut wr = windows::Win32::Foundation::RECT::default();
                     unsafe {
@@ -443,7 +507,7 @@ impl Win {
                         self.draw(gfx);
                         return (Some(LRESULT(0)), false);
                     }
-                    if x < SIDE_W && y > HEAD {
+                    if x < self.side_x() && y > HEAD {
                         if let Some(&(_, i)) = self.hot.side_dels.iter().find(|(r, _)| r.contains(x, y)) {
                             self.delete_side(i);
                         } else if let Some(&(_, i)) = self.hot.side_rows.iter().find(|(r, _)| r.contains(x, y)) {
@@ -526,7 +590,7 @@ impl Win {
                     unsafe {
                         let _ = ScreenToClient(self.hwnd, &mut pt);
                     }
-                    if (pt.x as f32 / self.scale) < SIDE_W {
+                    if (pt.x as f32 / self.scale) < self.side_x() {
                         self.side_scroll = (self.side_scroll - delta * 64.0).clamp(0.0, self.side_max);
                         self.draw(gfx);
                         return (Some(LRESULT(0)), false);
@@ -645,6 +709,11 @@ impl Win {
             WM_TIMER if wp.0 == T_BEAT => {
                 // the caret pulses; the dots turn faster while an answer is awaited
                 let want_fast = self.pending.is_some() || self.animating();
+                // p563: the side list has slid: back to the usual pace (set again just below)
+                if self.side_quick && !self.side_moving() {
+                    self.side_quick = false;
+                    self.fast = !want_fast;
+                }
                 if want_fast != self.fast {
                     self.fast = want_fast;
                     unsafe {
@@ -658,6 +727,95 @@ impl Win {
                 }
                 (Some(LRESULT(0)), false)
             }
+            // p563: the side list's edge is dragged to size it
+            WM_LBUTTONDOWN => {
+                let (x, y) = self.pt(lp);
+                if self.near_div(x, y) {
+                    self.side_drag = true;
+                    unsafe {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                    return (Some(LRESULT(0)), false);
+                }
+                (None, false)
+            }
+            WM_MOUSEMOVE if self.split => {
+                let (x, y) = self.pt(lp);
+                if !self.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    self.tracking = true;
+                }
+                if self.side_drag {
+                    let most = SIDE_MAX.min(self.w - 380.0).max(SIDE_MIN);
+                    let sw = x.clamp(SIDE_MIN, most);
+                    if (sw - self.side_w).abs() > 0.4 {
+                        self.side_w = sw;
+                        self.draw(gfx);
+                    }
+                    return (Some(LRESULT(0)), false);
+                }
+                let on = self.near_div(x, y);
+                let mut redraw = on != self.div_hot;
+                self.div_hot = on;
+                // put away, the side list peeks in over the chat while the pointer is at the window's left edge, and goes
+                // once the pointer leaves it
+                if self.side_hide {
+                    let want = if self.peek_on { x < self.side_w + 12.0 } else { x < 12.0 && y > HEAD };
+                    if want != self.peek_on {
+                        self.peek_on = want;
+                        self.kick();
+                        redraw = true;
+                    }
+                }
+                if redraw {
+                    self.draw(gfx);
+                }
+                (Some(LRESULT(0)), false)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                let mut redraw = std::mem::replace(&mut self.div_hot, false);
+                if self.peek_on && !self.side_drag {
+                    self.peek_on = false;
+                    self.kick();
+                    redraw = true;
+                }
+                if redraw {
+                    self.draw(gfx);
+                }
+                (Some(LRESULT(0)), false)
+            }
+            WM_SETCURSOR if (lp.0 & 0xFFFF) == 1 && self.split => {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(self.hwnd, &mut pt);
+                }
+                let (x, y) = (pt.x as f32 / self.scale, pt.y as f32 / self.scale);
+                if self.side_drag || self.near_div(x, y) {
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                    return (Some(LRESULT(1)), false);
+                }
+                (None, false)
+            }
+            WM_CAPTURECHANGED if self.side_drag => {
+                self.side_drag = false;
+                SIDE_PREF.with(|c| c.set((self.side_w, self.side_hide)));
+                self.draw(gfx);
+                (Some(LRESULT(0)), false)
+            }
             WM_CLOSE => (Some(LRESULT(0)), true),
             _ => (None, false),
         }
@@ -668,7 +826,7 @@ impl Win {
         let wiping = self.reveal.is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 2.6);
         // (and the round buttons turning into lenses, or doing their little animations)
         let lens_in = S_LENS_K.with(|c| c.get().0 < 1.0) && S_LENS.with(|l| !l.borrow().is_empty());
-        let wiping = wiping || lens_in || super::btn_moving();
+        let wiping = wiping || lens_in || super::btn_moving() || self.side_moving();
         let loading = self.turns.last().is_some_and(|t| super::pic_tags(&t.a).iter().any(|g| super::pic_loading(g)));
         wiping || loading
     }
@@ -682,6 +840,58 @@ impl Win {
     /// How tall the bottom is: the box, and the chips over it when there are files.
     fn foot(&self) -> f32 {
         FOOT + if self.atts.is_empty() { 0.0 } else { CHIPS }
+    }
+
+    /// p563: how far the chat is pushed right by the side list (its width while it is shown, less while it slides).
+    fn lay(&self) -> f32 {
+        if self.split {
+            self.side_w * side_ease(self.side_open)
+        } else {
+            0.0
+        }
+    }
+
+    /// How far the side list reaches into the window as it shows now (shown, or peeking in over the chat).
+    fn side_x(&self) -> f32 {
+        if self.split {
+            self.side_w * side_ease(self.side_open).max(side_ease(self.peek))
+        } else {
+            0.0
+        }
+    }
+
+    /// The pointer is on the side list's edge (where it is dragged to size it).
+    fn near_div(&self, x: f32, y: f32) -> bool {
+        self.split && !self.side_hide && self.side_open >= 0.999 && y > HEAD && (x - self.side_w).abs() < 5.0
+    }
+
+    /// Frames come quickly while the side list slides.
+    fn kick(&mut self) {
+        if !self.side_quick {
+            self.side_quick = true;
+            self.fast = true;
+            self.side_at = Some(Instant::now());
+            unsafe {
+                SetTimer(Some(self.hwnd), T_BEAT, 16, None);
+            }
+        }
+    }
+
+    /// The side list is still sliding in or out (or peeking).
+    fn side_moving(&self) -> bool {
+        let open_to = if self.side_hide { 0.0 } else { 1.0 };
+        let peek_to = if self.peek_on && self.side_hide { 1.0 } else { 0.0 };
+        (self.side_open - open_to).abs() > 1e-4 || (self.peek - peek_to).abs() > 1e-4
+    }
+
+    /// Moves the side list's slides on by the time since the last frame.
+    fn step_side(&mut self) {
+        let now = Instant::now();
+        let dt = self.side_at.map_or(0.0, |l| now.duration_since(l).as_secs_f32()).min(0.05);
+        self.side_at = Some(now);
+        let go = |v: f32, on: bool| if on { (v + dt / SIDE_S).min(1.0) } else { (v - dt / SIDE_S).max(0.0) };
+        self.side_open = go(self.side_open, !self.side_hide);
+        self.peek = go(self.peek, self.peek_on && self.side_hide);
     }
 
     /// Choose files for the next question.
@@ -948,6 +1158,10 @@ impl Win {
             }
         };
         let (w, h, sc) = (self.w, self.h, self.scale);
+        // p563: the side list's slides, and where it is
+        self.step_side();
+        let (lay, side_w, open_k) = (self.lay(), self.side_w, side_ease(self.side_open));
+        let peek_k = if self.side_hide { side_ease(self.peek) } else { 0.0 };
         let t = self.born.elapsed().as_secs_f32();
         let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).cos();
         let waiting = self.pending.is_some();
@@ -1051,18 +1265,22 @@ impl Win {
                     &super::black_fade(0.985, 0.04, super::BLACK_END, super::SIRI_FLOOR),
                 );
             }
-            super::lit_rim(&mut p, body, body_r, 0.7);
-            edge_glow(&mut p, body, body_r, 0.4 + 0.6 * gt);
+            // (p563: the rim's light and the glow inside it, softer)
+            super::lit_rim(&mut p, body, body_r, 0.4);
+            edge_glow(&mut p, body, body_r, (0.4 + 0.6 * gt) * 0.55);
             // p561: the side list's own shade, and a hairline between it and the chat
             if self.split {
                 p.push_clip(body);
                 let rc = p.push_round_clip(body, body_r);
                 p.fill_rect(
-                    Rect::new(body.x, body.y, (SIDE_W.min(body.right()) - body.x).max(0.0), body.h),
+                    Rect::new(body.x, body.y, (lay.min(body.right()) - body.x).max(0.0), body.h),
                     Color::white(0.035),
                 );
-                if body.right() > SIDE_W {
-                    p.line(SIDE_W, body.y + 14.0, SIDE_W, body.bottom() - 14.0, 1.0, Color::white(0.09));
+                if body.right() > lay && lay > 1.0 {
+                    // (p563: brighter while the pointer is on it: it can be dragged)
+                    let on = self.side_drag || self.div_hot;
+                    let (lw, la) = if on { (2.0, 0.28) } else { (1.0, 0.09) };
+                    p.line(lay, body.y + 14.0, lay, body.bottom() - 14.0, lw, Color::white(la));
                 }
                 if rc {
                     p.pop_round_clip();
@@ -1076,8 +1294,10 @@ impl Win {
                 let mut rounded = p.push_round_clip(body, body_r);
                 let listing = self.list.is_some();
                 let white = Color::white(0.96);
-                // p561: the side list
-                if self.split {
+                // p561: the side list (p563: it slides out and in as it is put away and brought back)
+                if self.split && open_k > 0.001 {
+                    let off = lay - side_w;
+                    p.set_local(1.0, 0.0, 0.0, off, 0.0);
                     (side_max, side_scroll) = side_panel(
                         &mut p,
                         &self.side,
@@ -1087,10 +1307,13 @@ impl Win {
                         &self.side_q,
                         side_scroll,
                         h,
+                        side_w,
                         pulse,
                         self.hwnd,
                         &mut hot,
                     );
+                    p.reset_local();
+                    shift_side(&mut hot, off);
                 }
 
                 if let Some(list) = &self.list {
@@ -1173,7 +1396,7 @@ impl Win {
                                 let c = &list[*i];
                                 let open = c.id == self.chat_id && !self.turns.is_empty();
                                 p.fill_rounded(r, 26.0, Color::rgba(0.12, 0.12, 0.13, 0.97));
-                                super::rim(&mut p, r, 26.0, 0.8);
+                                super::rim(&mut p, r, 26.0, 0.5);
                                 if open {
                                     p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
                                 }
@@ -1261,7 +1484,7 @@ impl Win {
                     if self.search {
                         let fr = Rect::new(sb.right() + 10.0, sb.y, nb.x - 10.0 - (sb.right() + 10.0), 48.0);
                         p.fill_rounded(fr, 24.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
-                        super::rim(&mut p, fr, 24.0, 0.8);
+                        super::rim(&mut p, fr, 24.0, 0.55);
                         let ir = Rect::new(fr.x + 18.0, fr.y, fr.w - 36.0, fr.h);
                         if self.input.is_empty() {
                             p.text("Search", ir, &TextStyle::new(15.0, Color::white(0.42)));
@@ -1277,10 +1500,9 @@ impl Win {
                 } else {
                     // -- the chat: what was asked in grey bubbles at the right, the answers as plain text ---------
                     // p561: beside the side list, the chat is the window's right-hand part
-                    let (w, body) =
-                        if self.split { (w - SIDE_W, Rect::new(0.0, 0.0, w - SIDE_W, h)) } else { (w, body) };
+                    let (w, body) = if self.split { (w - lay, Rect::new(0.0, 0.0, w - lay, h)) } else { (w, body) };
                     if self.split {
-                        p.set_local(1.0, 0.0, 0.0, SIDE_W, 0.0);
+                        p.set_local(1.0, 0.0, 0.0, lay, 0.0);
                     }
                     let foot = FOOT + if self.atts.is_empty() { 0.0 } else { CHIPS };
                     let area = Rect::new(24.0, HEAD, w - 48.0, (h - HEAD - foot).max(10.0));
@@ -1435,7 +1657,7 @@ impl Win {
                         let (tw, _) = p.measure(&name, &TextStyle::new(12.0, Color::white(0.9)));
                         let chip = Rect::new(cx0, inp.y - CHIPS + 6.0, (tw + 66.0).min(w - 40.0 - (cx0 - inp.x)), 30.0);
                         p.fill_rounded(chip, 15.0, Color::white(0.12));
-                        super::rim(&mut p, chip, 15.0, 0.7);
+                        super::rim(&mut p, chip, 15.0, 0.5);
                         p.icon(
                             if a.mime.starts_with("image/") { Icon::Image } else { Icon::File },
                             Rect::centered(chip.x + 17.0, chip.cy(), 14.0, 14.0),
@@ -1501,7 +1723,7 @@ impl Win {
                     // p561: back to the window's own place (and the chat's buttons with it)
                     if self.split {
                         p.reset_local();
-                        let sh = |r: Rect| Rect::new(r.x + SIDE_W, r.y, r.w, r.h);
+                        let sh = |r: Rect| Rect::new(r.x + lay, r.y, r.w, r.h);
                         hot.send = hot.send.map(sh);
                         hot.plus = hot.plus.map(sh);
                         hot.chips = hot.chips.iter().map(|r| sh(*r)).collect();
@@ -1529,14 +1751,60 @@ impl Win {
                 }
                 // p561: beside the side list: a new chat at the top left of the chat (no back: the list is always there)
                 if self.split {
-                    let nb = Rect::centered(SIDE_W + 34.0, 30.0, 36.0, 36.0);
+                    // (p563: right of the side list's button while the list is put away)
+                    let nb = Rect::centered(lay + 34.0 + 46.0 * (1.0 - open_k), 30.0, 36.0, 36.0);
                     glass_btn(&mut p, nb, false);
                     let na = super::btn_age("s-new");
                     let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
                     let prev = p.push_rotate(wig, nb.cx(), nb.cy());
                     p.icon(Icon::Edit, grow_r(nb.inset(10.5), super::btn_press(na)), white);
                     p.pop_local(prev);
-                    hot.compose = Some(nb.expand(4.0));
+                    if peek_k < 0.5 {
+                        hot.compose = Some(nb.expand(4.0));
+                    }
+                    // p563: put away, the side list peeks in over the chat (the pointer at the window's left edge)
+                    if peek_k > 0.001 && open_k < 0.001 {
+                        let off = side_w * (peek_k - 1.0);
+                        let pr = Rect::new(off, 0.0, side_w, h);
+                        // (a soft shadow along its right edge, then the list on dark glass)
+                        let sr = Rect::new(pr.right(), 0.0, 26.0, h);
+                        if let Some(g) = p.path(|b| super::rr(b, sr, 0.0)) {
+                            p.fill_geometry_hgrad(
+                                &g,
+                                sr.x,
+                                sr.right(),
+                                &[(0.0, Color::black(0.32 * peek_k)), (1.0, Color::black(0.0))],
+                            );
+                        }
+                        p.fill_rect(pr, Color::rgba(0.035, 0.035, 0.04, 0.97));
+                        p.line(pr.right(), 14.0, pr.right(), h - 14.0, 1.0, Color::white(0.09));
+                        p.set_local(1.0, 0.0, 0.0, off, 0.0);
+                        let mut ph = Hot::default();
+                        (side_max, side_scroll) = side_panel(
+                            &mut p,
+                            &self.side,
+                            &side_shown,
+                            if self.turns.is_empty() { 0 } else { self.chat_id },
+                            self.side_search,
+                            &self.side_q,
+                            side_scroll,
+                            h,
+                            side_w,
+                            pulse,
+                            self.hwnd,
+                            &mut ph,
+                        );
+                        p.reset_local();
+                        shift_side(&mut ph, off);
+                        hot.side_rows = ph.side_rows;
+                        hot.side_dels = ph.side_dels;
+                        hot.side_search = ph.side_search;
+                    }
+                    // p563: the side list's button: puts it away, or brings it back
+                    let tb = Rect::centered(34.0, 30.0, 36.0, 36.0);
+                    glass_btn(&mut p, tb, false);
+                    side_glyph(&mut p, tb.cx(), tb.cy(), white, super::btn_press(super::btn_age("s-side")));
+                    hot.side_toggle = Some(tb.expand(4.0));
                 }
                 if !self.split && (!listing || !self.turns.is_empty()) {
                     let back = Rect::centered(34.0, 30.0, 36.0, 36.0);
@@ -1602,6 +1870,7 @@ fn side_panel(
     q: &str,
     scroll: f32,
     h: f32,
+    sw: f32,
     pulse: f32,
     hwnd: HWND,
     hot: &mut Hot,
@@ -1609,17 +1878,18 @@ fn side_panel(
     const GAP: f32 = 10.0;
     const PAD: f32 = 14.0;
     let white = Color::white(0.96);
-    p.text("Siri", Rect::new(22.0, 10.0, 160.0, 40.0), &TextStyle::new(22.0, white).weight(700));
-    let sb = Rect::centered(SIDE_W - 34.0, 30.0, 36.0, 36.0);
+    // (p563: right of the side list's button)
+    p.text("Siri", Rect::new(62.0, 10.0, 160.0, 40.0), &TextStyle::new(22.0, white).weight(700));
+    let sb = Rect::centered(sw - 34.0, 30.0, 36.0, 36.0);
     glass_btn(p, sb, searching);
     let sa = super::btn_age("s-search");
     magnifier(p, sb.cx(), sb.cy(), 0.85 * super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35)), white);
     hot.side_search = Some(sb.expand(4.0));
     let mut top = HEAD + 2.0;
     if searching {
-        let fr = Rect::new(PAD, HEAD, SIDE_W - PAD * 2.0, 36.0);
+        let fr = Rect::new(PAD, HEAD, sw - PAD * 2.0, 36.0);
         p.fill_rounded(fr, 18.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
-        super::rim(p, fr, 18.0, 0.8);
+        super::rim(p, fr, 18.0, 0.55);
         let ir = Rect::new(fr.x + 14.0, fr.y, fr.w - 28.0, fr.h);
         if q.is_empty() {
             p.text("Search", ir, &TextStyle::new(14.0, Color::white(0.42)));
@@ -1633,8 +1903,10 @@ fn side_panel(
         }
         top += 44.0;
     }
-    let area = Rect::new(PAD, top, SIDE_W - PAD * 2.0, (h - top).max(10.0));
-    let cw = ((area.w - GAP) * 0.5).floor();
+    let area = Rect::new(PAD, top, sw - PAD * 2.0, (h - top).max(10.0));
+    // (p563: one column of cards once the list is narrow)
+    let two = area.w >= 300.0;
+    let cw = if two { ((area.w - GAP) * 0.5).floor() } else { area.w };
     // (the cards' heights come from how long their words are, not from laying the words out: a long list stays cheap)
     let lines =
         |s: &str, px: f32, most: f32| ((s.chars().count() as f32 * px / (cw - 24.0).max(20.0)).ceil()).clamp(1.0, most);
@@ -1655,8 +1927,8 @@ fn side_panel(
                 0.0
             }
         };
-        let ch = (36.0 + tl * 19.0 + extra + 14.0).max(cw * 0.9);
-        let k = if col_y[1] < col_y[0] { 1 } else { 0 };
+        let ch = (36.0 + tl * 19.0 + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
+        let k = if two && col_y[1] < col_y[0] { 1 } else { 0 };
         lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
         col_y[k] += ch + GAP;
     }
@@ -1691,7 +1963,7 @@ fn side_panel(
         }
         let c = &side[*i];
         p.fill_rounded(r, 22.0, Color::white(0.075));
-        super::rim(p, r, 22.0, 0.6);
+        super::rim(p, r, 22.0, 0.4);
         if c.id == open_id {
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
         }
@@ -1730,7 +2002,7 @@ fn side_panel(
     }
     p.pop_clip();
     // the list fades out at the bottom
-    let fade = Rect::new(0.0, h - 56.0, SIDE_W, 56.0);
+    let fade = Rect::new(0.0, h - 56.0, sw, 56.0);
     if let Some(g) = p.path(|b| super::rr(b, fade, 0.0)) {
         p.fill_geometry_vgrad(
             &g,
@@ -1740,6 +2012,31 @@ fn side_panel(
         );
     }
     (max, scroll)
+}
+
+/// p563: eased (slow at both ends).
+fn side_ease(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// p563: the side list's clickable places, moved by `dx` (it was drawn slid that far).
+fn shift_side(hot: &mut Hot, dx: f32) {
+    if dx.abs() < 0.01 {
+        return;
+    }
+    let sh = |r: Rect| Rect::new(r.x + dx, r.y, r.w, r.h);
+    for e in hot.side_rows.iter_mut().chain(hot.side_dels.iter_mut()) {
+        e.0 = sh(e.0);
+    }
+    hot.side_search = hot.side_search.map(sh);
+}
+
+/// p563: the side list's button: a rounded window with a bar down its left side (as macOS has it), `k` its size.
+fn side_glyph(p: &mut Painter, cx: f32, cy: f32, c: Color, k: f32) {
+    let r = Rect::centered(cx, cy, 17.0 * k, 14.0 * k);
+    p.stroke_rounded(r, 3.5 * k, 1.6, c);
+    p.line(r.x + 5.5 * k, r.y + 1.5, r.x + 5.5 * k, r.bottom() - 1.5, 1.6, c);
 }
 
 /// Which day group a chat goes under (iOS 27 groups the conversations by how long ago they were).
@@ -1834,7 +2131,7 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
     if let Some(g) = p.path(|b| super::rr(b, r, rad)) {
         p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.08)), (0.5, Color::white(0.0))]);
     }
-    super::rim(p, r, rad, 1.2);
+    super::rim(p, r, rad, 0.8);
 }
 
 /// A round button of glass (lit while its mode is on).
@@ -1851,10 +2148,9 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     if lit {
         p.fill_circle(cx, cy, rad, Color::white(0.10));
     }
-    if let Some(g) = p.path(|b| super::rr(b, r, rad)) {
-        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.10)), (0.5, Color::white(0.0))]);
-    }
-    super::rim(p, r, rad, 1.4);
+    // (p563: lit like a dome, so it looks 3D; the rim softer)
+    super::dome(p, cx, cy, rad, 1.0);
+    super::rim(p, r, rad, 0.9);
 }
 
 /// `r` grown (or shrunk) by `k` about its middle.

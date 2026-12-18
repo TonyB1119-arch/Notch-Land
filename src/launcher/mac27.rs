@@ -4998,12 +4998,48 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
 /// the card's black top it is black too), with a faint light at its top and the hairline rim.
 fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
+    // (p563: a soft shadow under it, and lit like a dome)
+    p.fill_circle(cx, cy + 1.5, rad + 1.0, Color::black(0.20));
     p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.55));
     p.fill_circle(cx, cy, rad, Color::rgba(0.17, 0.17, 0.18, 0.80));
-    if let Some(g) = p.path(|b| rr(b, r, rad)) {
-        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.07)), (0.55, Color::white(0.0))]);
+    dome(p, cx, cy, rad, 1.0);
+    p.glass_rim(r, rad, 0.5, GLASS_LIGHT);
+}
+
+/// p563: lit like a dome of glass, so a round button looks 3D: light over its top, a soft band of gloss inside the
+/// rim, shade toward the bottom and light gathered in its lower lip (as a thick lens has it). `k` is how much shows.
+pub(super) fn dome(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32) {
+    if rad < 3.0 || k <= 0.01 {
+        return;
     }
-    p.glass_rim(r, rad, 0.7, GLASS_LIGHT);
+    let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
+    let base = p.alpha;
+    p.alpha = base * k.min(1.0);
+    if let Some(g) = p.path(|b| rr(b, r, rad)) {
+        p.fill_geometry_vgrad(
+            &g,
+            r.y,
+            r.bottom(),
+            &[
+                (0.0, Color::white(0.15)),
+                (0.45, Color::white(0.02)),
+                (0.68, Color::black(0.0)),
+                (1.0, Color::black(0.22)),
+            ],
+        );
+    }
+    let rc = p.push_round_clip(r, rad);
+    let gloss = Rect::new(cx - rad * 0.62, cy - rad * 0.88, rad * 1.24, rad * 0.62);
+    if let Some(g) = p.path(|b| rr(b, gloss, gloss.h * 0.5)) {
+        p.fill_geometry_vgrad(&g, gloss.y, gloss.bottom(), &[(0.0, Color::white(0.20)), (1.0, Color::white(0.0))]);
+    }
+    if rc {
+        p.pop_round_clip();
+    }
+    p.push_clip(Rect::new(r.x, cy + rad * 0.30, r.w, rad));
+    p.stroke_circle(cx, cy, rad - 1.6, 1.6, Color::white(0.10));
+    p.pop_clip();
+    p.alpha = base;
 }
 
 /// One piece of glass: Windows' live blur (or the blurred copy of the screen) under a dark tint.
@@ -8941,7 +8977,7 @@ impl Launcher {
                         for (i, h) in found.iter().enumerate() {
                             let row = Rect::new(area.x, y, area.w, FROW - 6.0);
                             p.fill_rounded(row, 14.0, Color::white(if i == self.sp.fsel { 0.14 } else { 0.07 }));
-                            rim(&mut p, row, 14.0, 0.8);
+                            rim(&mut p, row, 14.0, 0.5);
                             glyph(
                                 &mut p,
                                 Rect::centered(row.x + 30.0, row.cy(), 40.0, 40.0),
@@ -9007,12 +9043,15 @@ impl Launcher {
                 let side = if mini_on { 14.0 } else { 58.0 };
                 let inp = Rect::new(c.x + side, iy - 20.0, c.w - side - 58.0, 40.0);
                 p.fill_rounded(inp, 20.0, Color::white(0.10));
-                rim(&mut p, inp, 20.0, 0.8);
+                rim(&mut p, inp, 20.0, 0.5);
                 let plus = Rect::centered(c.x + 32.0, iy, 36.0, 36.0);
                 disc(&mut p, g_img, g_whole, c.right() - 32.0, iy, 18.0 * bk);
+                // (p563: and lit like a dome, so it looks 3D)
+                dome(&mut p, c.right() - 32.0, iy, 18.0 * bk, 1.0);
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
                     disc(&mut p, g_img, g_whole, plus.cx(), plus.cy(), 18.0 * bk);
+                    dome(&mut p, plus.cx(), plus.cy(), 18.0 * bk, 1.0);
                     // attach: the plus turns a quarter round as the files are picked
                     let pa = btn_age("plus");
                     let turn = if pa < 0.45 {
