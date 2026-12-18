@@ -5194,6 +5194,12 @@ impl App {
         }
     }
 
+    /// p561: Siri in the dock: its icon opens the Siri window (or brings it forward).
+    pub fn open_siri_window(&mut self) {
+        let comp = self.host.compositor.clone();
+        crate::launcher::mac27::siri::open(&self.gfx, &comp, &self.cfg.gemini, Vec::new(), 0, false, self.scale);
+    }
+
     /// Start, update or remove the dock to match the settings.
     fn dock_apply(&mut self) {
         self.menubar_apply();

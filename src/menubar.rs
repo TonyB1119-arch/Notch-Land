@@ -471,7 +471,8 @@ fn tahoe_rim(p: &Painter, r: Rect, rad: f32) {
 fn cc_light_dir(r: Rect) -> (f32, f32) {
     match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
         Some((lx, ly)) if (lx - r.cx()).abs() + (ly - r.cy()).abs() > 1.0 => (lx - r.cx(), ly - r.cy()),
-        _ => (-0.15, -0.99),
+        // (p561: from the top left, as in Apple's screenshots)
+        _ => (-0.55, -0.84),
     }
 }
 
@@ -2112,6 +2113,11 @@ thread_local! {
         const { std::cell::Cell::new((None, None, false)) };
 }
 
+thread_local! {
+    /// p561: panels open and close in one piece: a panel that opens is waiting for its glass (its opening waits too).
+    static OPEN_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// p559: how much of a panel that is opening shows (0 while its glass is still being drawn for the first time, at most
 /// 0.15 s; then 1, the frame after its glass shows, once Windows has put the glass on the screen).
 fn open_hold(pan: Option<Panel>, waiting: bool) -> f32 {
@@ -2928,6 +2934,9 @@ impl MenuBar {
         let hold = open_hold(self.pan, self.host.glass_waiting());
         let fa = fa * hold;
         let rim_a = self.rim_a * hold;
+        // p561: panels open and close in one piece: while it waits its glass is drawn unseen, and its opening waits too
+        let gate = hold < 0.5 && self.pan.is_some();
+        OPEN_GATE.with(|g| g.set(gate));
         let blur_a = self.blur_a;
         let cards = self.lay.rims.clone();
         CARD_A.store(self.cfg.glass_blur.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -3401,7 +3410,12 @@ impl MenuBar {
                     }
                     _ => (r, rad),
                 };
-                (Rect::new(r.x * sc, (r.y + dy) * sc, r.w * sc, r.h * sc), rad * sc, op * eg * keep)
+                // (p561: while the panel waits, its glass is drawn but not seen)
+                (
+                    Rect::new(r.x * sc, (r.y + dy) * sc, r.w * sc, r.h * sc),
+                    rad * sc,
+                    if gate { op * 0.02 } else { op * eg * keep },
+                )
             })
             .collect();
         let mut shapes = shapes;
@@ -3771,6 +3785,13 @@ impl MenuBar {
         self.pan_s.step(dt);
         self.pan_s.value = self.pan_s.value.max(0.0);
         self.pan_t = self.pan_s.value.min(1.0);
+        // p561: a panel whose glass is still being drawn waits to open (at most 0.15 s); then its glass and its contents
+        // fade and zoom in together, from nothing
+        if OPEN_GATE.with(|g| g.get()) && self.pan_to > 0.5 && self.pan_next.is_none() {
+            self.pan_s.value = 0.0;
+            self.pan_s.velocity = 0.0;
+            self.pan_t = 0.0;
+        }
         PAN_RAW.store(self.pan_s.value.to_bits(), Ordering::Relaxed);
         // the old panel has gone: the next one comes in
         if let Some(k) = self.pan_next {
@@ -6262,7 +6283,7 @@ fn ctl_circle(p: &mut Painter, c: (f32, f32), d: f32, on: bool, icon: Option<Ico
         }
     }
     if !on && clear_glass() {
-        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (-0.15, -0.99));
+        p.glass_rim(Rect::centered(c.0, c.1, d, d), d * 0.5, RIM_DARK, (-0.55, -0.84));
     }
 }
 
@@ -6464,7 +6485,7 @@ fn draw_ctl(
                     let out = Rect::centered(r.right() - 29.0, r.y + 52.0, 35.0, 35.0);
                     if clear_glass() {
                         p.fill_circle(out.cx(), out.cy(), 17.5, Color::white(0.24));
-                        p.glass_rim(out, 17.5, RIM_DARK, (-0.15, -0.99));
+                        p.glass_rim(out, 17.5, RIM_DARK, (-0.55, -0.84));
                     }
                     p.icon(Icon::Headphones, out.center_square(20.0), white);
                 }

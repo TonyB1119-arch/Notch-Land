@@ -155,7 +155,8 @@ const PANEL_R: f32 = 24.0;
 const WORK_H: f32 = 41.0;
 /// The assistant card: where its top edge is, and how short and how tall it gets.
 const CARD_TOP: f32 = 22.0;
-const CARD_MIN: f32 = 230.0;
+// (p561: Siri's card is as tall as what it shows, down to this)
+const CARD_MIN: f32 = 150.0;
 const CARD_MAX: f32 = 560.0;
 /// Space above the first row of the four categories (Apple's Spotlight proportions).
 const CAT_HEAD: f32 = 9.0;
@@ -3790,7 +3791,8 @@ fn edge_glint(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 const BLACK_END: f32 = 0.56;
 /// How much dark tint Siri's card and window keep under the clear part, so their words stay easy to read over a bright
 /// background (0 for fully clear glass).
-const SIRI_FLOOR: f32 = 0.22;
+// (p561: Siri's card fades almost to clear glass at the bottom, as Apple's)
+const SIRI_FLOOR: f32 = 0.05;
 
 /// A cool white frost for the bar's clear glass: nothing down to 28% of the height, then rising smoothly to `a` at the
 /// bottom, so over a dark or empty screen the bar still reads as frosted glass instead of black.
@@ -4083,7 +4085,8 @@ fn rim(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 }
 
 /// Where the light on the launcher's glass comes from (the top right, as its lit edges have it).
-const GLASS_LIGHT: (f32, f32) = (0.70, -0.71);
+// (p561: from the top left, as everywhere else)
+const GLASS_LIGHT: (f32, f32) = (-0.55, -0.84);
 
 /// The edge of the launcher's glass the way the control center's tiles have it: light at the top left and the
 /// bottom right corners, fading out toward the middle of each side.
@@ -4181,7 +4184,8 @@ fn bar_fade(card: f32, floor: f32) -> [(f32, Color); 18] {
         (0.85, 0.59),
         (1.0, 0.50),
     ];
-    let soft = black_soft(0.97, 0.10, 0.96, floor);
+    // p561: Siri's card: black over its top, then a long, deep fade (measured on Apple's: still dark at 40%)
+    let soft = black_soft(0.95, 0.34, 0.86, floor);
     let at = |u: f32, st: &[(f32, f32)]| -> f32 {
         for w in st.windows(2) {
             if u <= w[1].0 {
@@ -4988,6 +4992,18 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
     }
     // its rim: the real glass edge (handed over to the lens's as it comes in)
     p.glass_rim(r, rad, 0.85 * (1.0 - lk), GLASS_LIGHT);
+}
+
+/// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
+/// the card's black top it is black too), with a faint light at its top and the hairline rim.
+fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
+    let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
+    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.55));
+    p.fill_circle(cx, cy, rad, Color::rgba(0.17, 0.17, 0.18, 0.80));
+    if let Some(g) = p.path(|b| rr(b, r, rad)) {
+        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.07)), (0.55, Color::white(0.0))]);
+    }
+    p.glass_rim(r, rad, 0.7, GLASS_LIGHT);
 }
 
 /// One piece of glass: Windows' live blur (or the blurred copy of the screen) under a dark tint.
@@ -7703,8 +7719,7 @@ impl Launcher {
                     if self.sp.a_siri >= 0.995 && self.sp.a_work < 0.005 && grab_pull.abs() < 0.5 && !grab_moving =>
                 {
                     let c = shape;
-                    lens.push((Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0), 17.0, true));
-                    lens.push((Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0), 17.0, true));
+                    // (p561: the two top buttons are dark glass over the card itself now, not lenses on the screen)
                     let iy = c.bottom() - 46.0;
                     if !mini() {
                         lens.push((Rect::centered(c.x + 32.0, iy, 36.0, 36.0), 18.0, true));
@@ -8784,7 +8799,7 @@ impl Launcher {
                 // close at the left, expand at the right
                 let bk = 0.55 + 0.45 * pop(a_siri);
                 let close = Rect::centered(c.x + 30.0, c.y + 30.0, 34.0, 34.0);
-                disc(&mut p, g_img, g_whole, close.cx(), close.cy(), 17.0 * bk);
+                card_btn(&mut p, close.cx(), close.cy(), 17.0 * bk);
                 // closing: the cross turns a quarter round as the card goes
                 let xa = btn_age("close");
                 let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
@@ -8792,7 +8807,7 @@ impl Launcher {
                 p.icon(Icon::Close, grow(close.inset(10.0), bk * btn_press(xa)), Color::white(0.90));
                 p.pop_local(prev);
                 let ex = Rect::centered(c.right() - 30.0, c.y + 30.0, 34.0, 34.0);
-                disc(&mut p, g_img, g_whole, ex.cx(), ex.cy(), 17.0 * bk);
+                card_btn(&mut p, ex.cx(), ex.cy(), 17.0 * bk);
                 {
                     // two corners pointing out
                     let (x, y) = (ex.cx(), ex.cy());

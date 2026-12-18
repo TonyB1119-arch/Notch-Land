@@ -54,6 +54,212 @@ const T_HIDE: usize = 3;
 const T_GLASS: usize = 4;
 /// Posted by the thread that made a new glass edge.
 const WM_DOCK_GLASS: u32 = WM_APP + 8;
+/// p561: the glass right-click menu: a row was chosen (it is done outside the app's borrow).
+const WM_DOCK_CMD: u32 = WM_APP + 9;
+/// p561: the menu closes a moment after the pointer leaves the dock.
+const T_MENU: usize = 5;
+/// p561: the menu's width, a row's height, the room round its groups and inside them (dips), its corners.
+const MENU_W: f32 = 250.0;
+const MENU_ROW: f32 = 33.0;
+const MENU_PAD: f32 = 7.0;
+const MENU_IN: f32 = 6.0;
+const MENU_R: f32 = 24.0;
+
+/// p561: what the right-click menu is for: (label, path, pinned, exe, a window of it or 0).
+type MenuTarget = (String, String, bool, String, isize);
+
+/// p561: the dock's glass right-click menu: what it is for, where it hangs (the icon's middle, window dips), its rows
+/// in groups (command, icon, words, red), the new list of hidden apps for "Don't Show in Dock".
+struct DockMenu {
+    target: Option<MenuTarget>,
+    x: f32,
+    groups: Vec<Vec<(u8, char, String, bool)>>,
+    hide_list: String,
+}
+
+thread_local! {
+    /// p561: the row chosen in the menu, done once the app is free: (command, what for, the hidden apps' new list)
+    static MENU_JOB: std::cell::RefCell<Option<(u8, Option<MenuTarget>, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// p561: windows Dynamic Notch hid ("Hide" in the dock's menu); they come back when their app is clicked, when Dynamic
+/// Notch ends, or at its next start (kept in a file, in case it ends without a word).
+static HIDDEN_WINS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+fn hidden_file() -> PathBuf {
+    app_dir().join("dock-hidden.txt")
+}
+
+fn is_hidden(h: isize) -> bool {
+    HIDDEN_WINS.lock().map(|v| v.contains(&h)).unwrap_or(false)
+}
+
+fn save_hidden(v: &[isize]) {
+    if v.is_empty() {
+        let _ = std::fs::remove_file(hidden_file());
+    } else {
+        let s: Vec<String> = v.iter().map(|h| h.to_string()).collect();
+        let _ = std::fs::write(hidden_file(), s.join("\n"));
+    }
+}
+
+/// p561: shows again every window Dynamic Notch hid (the ones in the file too, from a run that ended without a word).
+fn unhide_all() {
+    let mut v = HIDDEN_WINS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    if let Ok(s) = std::fs::read_to_string(hidden_file()) {
+        v.extend(s.lines().filter_map(|l| l.trim().parse::<isize>().ok()));
+    }
+    for h in v {
+        unsafe {
+            if IsWindow(Some(HWND(h as *mut _))).as_bool() {
+                let _ = ShowWindow(HWND(h as *mut _), SW_SHOWNA);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(hidden_file());
+}
+
+/// p561: the app windows of the program that owns window `hwnd` (with the ones Dynamic Notch hid).
+fn app_windows_of(hwnd: isize) -> Vec<isize> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return Vec::new();
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let st = &mut *(lp.0 as *mut (u32, Vec<isize>));
+        let mut p = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        if p == st.0 && (is_app_window(h) || is_hidden(h.0 as isize)) {
+            st.1.push(h.0 as isize);
+        }
+        true.into()
+    }
+    let mut st: (u32, Vec<isize>) = (pid, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut _ as isize));
+    }
+    st.1
+}
+
+/// p561: shows again the windows of this app that Dynamic Notch hid. True when there were some.
+fn unhide_app(hwnd: isize) -> bool {
+    let wins = app_windows_of(hwnd);
+    let mut g = match HIDDEN_WINS.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let back: Vec<isize> = g.iter().copied().filter(|h| wins.contains(h)).collect();
+    if back.is_empty() {
+        return false;
+    }
+    g.retain(|h| !back.contains(h));
+    save_hidden(&g);
+    drop(g);
+    for h in &back {
+        unsafe {
+            let _ = ShowWindow(HWND(*h as *mut _), SW_SHOW);
+        }
+    }
+    if let Some(h) = back.first() {
+        sys::activate_window(*h);
+    }
+    true
+}
+
+/// p561: does the row chosen in the glass menu (outside the app's borrow: the settings are written and reloaded).
+fn menu_command(hwnd: HWND, cmd: u8, target: Option<MenuTarget>, hide_list: String) {
+    let wins = target.as_ref().map(|t| if t.4 != 0 { app_windows_of(t.4) } else { Vec::new() }).unwrap_or_default();
+    match (cmd, target) {
+        (1, Some((_, path, pinned, _, _))) => {
+            let mut items = crate::window::with_app(|a| a.dock_items()).unwrap_or_default();
+            if pinned {
+                items.retain(|s| !same_path(s, &path));
+            } else if !items.iter().any(|s| same_path(s, &path)) {
+                items.push(format!("{}|{}", nice_name(&path), path));
+            }
+            save_items(&items);
+        }
+        (2, _) => {
+            crate::window::with_app(|a| a.dock_open_picker());
+        }
+        (12, _) => {
+            crate::window::with_app(|a| a.open_siri_window());
+        }
+        (3, Some((label, ..))) => {
+            if let Some(src) = pick_image(hwnd) {
+                let _ = std::fs::create_dir_all(icons_dir());
+                if std::fs::copy(&src, icons_dir().join(format!("{label}.png"))).is_ok() {
+                    crate::window::with_app(|a| a.dock_reload_icons());
+                }
+            }
+        }
+        (4, Some((label, ..))) => {
+            let _ = std::fs::remove_file(icons_dir().join(format!("{label}.png")));
+            let _ = std::fs::remove_file(icons_dir().join(format!("{}.png", label.to_ascii_lowercase())));
+            crate::window::with_app(|a| a.dock_reload_icons());
+        }
+        (5, Some(_)) => {
+            // Don't Show in Dock: its program goes on the list of apps the dock leaves out
+            crate::config::set_value("dock", "hide_apps", &hide_list);
+            crate::window::with_app(|a| a.on_menu(crate::tray::CMD_RELOAD));
+        }
+        (6, Some((_, path, ..))) => {
+            let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn();
+        }
+        (7, Some(_)) => {
+            // Hide: its windows go away (not minimized) until its icon is clicked again
+            if let Ok(mut g) = HIDDEN_WINS.lock() {
+                for h in &wins {
+                    unsafe {
+                        if IsWindowVisible(HWND(*h as *mut _)).as_bool() {
+                            let _ = ShowWindow(HWND(*h as *mut _), SW_HIDE);
+                            if !g.contains(h) {
+                                g.push(*h);
+                            }
+                        }
+                    }
+                }
+                save_hidden(&g);
+            }
+        }
+        (8, Some(_)) => {
+            for h in &wins {
+                unsafe {
+                    let _ = ShowWindow(HWND(*h as *mut _), SW_MINIMIZE);
+                }
+            }
+        }
+        (9 | 10, Some((_, _, _, _, w))) => {
+            // Close All Windows / Quit: each window is asked to close (the app may ask to save first)
+            unhide_app(w);
+            for h in &wins {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(*h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        (11, Some((_, _, _, _, w))) => {
+            // Force Quit: the program is ended at once
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(HWND(w as *mut _), Some(&mut pid));
+            }
+            if pid != 0 && pid != std::process::id() {
+                unhide_app(w);
+                unsafe {
+                    if let Ok(h) = OpenProcess(windows::Win32::System::Threading::PROCESS_TERMINATE, false, pid) {
+                        let _ = windows::Win32::System::Threading::TerminateProcess(h, 1);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
 /// A finished glass edge: the rim (None = could not be made), the bar it was made for (logical), where the bar
 /// was in the window (pixels) and its size (pixels).
 type GlassOut = (Option<crate::refract::BarRim>, Rect, i32, i32, (i32, i32));
@@ -117,6 +323,8 @@ pub struct Dock {
     last_tick: Instant,
     hook: Option<HWINEVENTHOOK>,
     picker: bool,
+    /// p561: the glass right-click menu, while it is open.
+    dmenu: Option<DockMenu>,
     apps: Vec<Item>,
     scroll: usize,
     mon: HMONITOR,
@@ -157,6 +365,8 @@ pub struct Dock {
 impl Dock {
     pub fn new(gfx: &Gfx, compositor: Compositor) -> windows::core::Result<Self> {
         let hwnd = create_window()?;
+        // p561: windows hidden from the dock's menu by a run that ended without a word come back
+        unhide_all();
         let host = Host::new_shared(hwnd, gfx, 64, 64, compositor)?;
         let res = Res::new(gfx)?;
         let _ = std::fs::create_dir_all(icons_dir());
@@ -191,6 +401,7 @@ impl Dock {
             last_tick: Instant::now(),
             hook: Some(hook),
             picker: false,
+            dmenu: None,
             apps: Vec::new(),
             scroll: 0,
             mon: HMONITOR::default(),
@@ -350,8 +561,11 @@ impl Dock {
             let room = (work.right - work.left) as f32 / scale - 8.0;
             let win_w = (rest + 2.0 * pad + base * (mag - 1.0) * 2.4 + 24.0).min(room).max(120.0);
             let win_w = if self.picker { win_w.max(PICK_W + 16.0).min(room.max(PICK_W + 16.0)) } else { win_w };
+            let win_w =
+                if self.dmenu.is_some() { win_w.max(MENU_W + 24.0).min(room.max(MENU_W + 24.0)) } else { win_w };
             let win_h = base * mag + 2.0 * pad + 44.0 + self.foot().max(FOOT) - FOOT
-                + if self.picker { PICK_H + 12.0 } else { 0.0 };
+                + if self.picker { PICK_H + 12.0 } else { 0.0 }
+                + self.menu_size().map_or(0.0, |h| h + 14.0);
             let (wpx, hpx) = ((win_w * scale).ceil() as i32, (win_h * scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
             let lift = if self.cfg.auto_hide || self.cfg.melt { 0 } else { (self.cfg.bottom_margin * scale) as i32 };
@@ -389,7 +603,7 @@ impl Dock {
     /// Clicks only land on the bar while the pointer is away, and on the whole window (room for the
     /// grown icons and the label) while it is over the dock.
     fn set_region(&mut self, full: bool) {
-        let mode = if self.picker {
+        let mode = if self.picker || self.dmenu.is_some() {
             1u8
         } else if self.hidden() && !full {
             2u8
@@ -538,7 +752,8 @@ impl Dock {
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
         // BAR_STILL: the bar keeps its resting size and place; only the icons grow (and may reach past its ends)
         let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
-        let radius = bar.h * 0.36;
+        // p561: corners as round as Apple's dock (about a quarter of its height)
+        let radius = bar.h * 0.27;
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
         let op = self.cfg.opacity;
@@ -562,9 +777,28 @@ impl Dock {
         );
         // the bar is a piece of glass like the menus': Windows' live blur, bent at its edge by the graphics card
         self.host.set_backdrop_rounded(Rect::new(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
-        self.host.set_glass_styles(if clear { &[8u8][..] } else { &[][..] });
+        // p561: the right-click menu is a piece of the same glass
+        let menu_r = self.menu_rect();
+        let menu_hit = self.menu_hit(self.mx_to, self.my);
+        self.host.set_glass_styles(if clear && menu_r.is_some() {
+            &[8u8, 8u8][..]
+        } else if clear {
+            &[8u8][..]
+        } else {
+            &[][..]
+        });
         self.host.set_glass_bend(if clear || crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
-        self.host.set_glass(&[dock_glass]);
+        match menu_r {
+            Some(m) => self.host.set_glass(&[
+                dock_glass,
+                (
+                    Rect::new(m.x * sc, m.y * sc, m.w * sc, m.h * sc),
+                    MENU_R * sc,
+                    if self.cfg.glass { dock_glass.2.max(0.6) } else { 0.0 },
+                ),
+            ]),
+            None => self.host.set_glass(&[dock_glass]),
+        }
         let hover = if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() {
             hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my)
         } else {
@@ -690,6 +924,37 @@ impl Dock {
                 p.stroke_rounded(pill.inset(0.5), lh * 0.5 - 0.5, 1.0, Color::white(0.16));
                 p.text(&text, pill, &st);
             }
+            if let (Some(mr), Some(m)) = (menu_r, self.dmenu.as_ref()) {
+                // p561: the glass right-click menu, as Apple's: rounded groups of rows on a piece of glass
+                p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
+                if clear {
+                    crate::menubar::glass_skin(&p, mr, MENU_R);
+                } else {
+                    p.fill_rounded(mr, MENU_R, Color::rgba(0.08, 0.08, 0.10, if self.cfg.glass { 0.62 } else { 0.96 }));
+                    p.glass_rim(mr, MENU_R, 0.8, (-0.55, -0.84));
+                }
+                let mut y = mr.y + MENU_PAD;
+                for g in &m.groups {
+                    let gh = g.len() as f32 * MENU_ROW + 2.0 * MENU_IN;
+                    let gr = Rect::new(mr.x + MENU_PAD, y, mr.w - 2.0 * MENU_PAD, gh);
+                    p.fill_rounded(gr, MENU_R - MENU_PAD, Color::white(0.07));
+                    p.glass_rim(gr, MENU_R - MENU_PAD, 0.55, (-0.55, -0.84));
+                    for (k, (cmd, ic, words, red)) in g.iter().enumerate() {
+                        let row = Rect::new(gr.x + 4.0, gr.y + MENU_IN + k as f32 * MENU_ROW, gr.w - 8.0, MENU_ROW);
+                        let col = if *red { Color::rgba(1.0, 0.36, 0.36, 0.96) } else { Color::white(0.94) };
+                        if menu_hit == Some(*cmd) {
+                            p.fill_rounded(row, 9.0, Color::white(0.12));
+                        }
+                        p.glyph(*ic, Rect::new(row.x + 6.0, row.y, 24.0, row.h), 14.5, col);
+                        p.text(
+                            words,
+                            Rect::new(row.x + 38.0, row.y, row.w - 42.0, row.h),
+                            &TextStyle::new(13.5, col).medium(),
+                        );
+                    }
+                    y += gh + MENU_PAD;
+                }
+            }
             if self.picker {
                 p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);
                 let pw = panel;
@@ -766,6 +1031,31 @@ impl Dock {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN if self.picker => Some(LRESULT(0)),
+            // p561: a click on a row of the glass menu does it; anywhere else closes the menu
+            WM_LBUTTONDOWN if self.dmenu.is_some() => Some(LRESULT(0)),
+            WM_LBUTTONUP if self.dmenu.is_some() => {
+                let (x, y) = self.point(lp);
+                if let Some(cmd) = self.menu_hit(x, y) {
+                    let m = self.dmenu.as_ref();
+                    let job =
+                        (cmd, m.and_then(|m| m.target.clone()), m.map(|m| m.hide_list.clone()).unwrap_or_default());
+                    MENU_JOB.with(|j| *j.borrow_mut() = Some(job));
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_DOCK_CMD, WPARAM(0), LPARAM(0));
+                    }
+                }
+                self.close_menu(gfx);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == T_MENU => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), T_MENU);
+                }
+                if self.dmenu.is_some() {
+                    self.close_menu(gfx);
+                }
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP if self.picker => {
                 let (x, y) = self.point(lp);
                 self.picker_click(gfx, x, y);
@@ -773,6 +1063,12 @@ impl Dock {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(lp);
+                // (p561: the pointer is back: the menu stays)
+                if self.dmenu.is_some() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_MENU);
+                    }
+                }
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -823,6 +1119,12 @@ impl Dock {
             }
             MOUSELEAVE => {
                 self.tracking = false;
+                // (p561: the menu closes a moment after the pointer leaves)
+                if self.dmenu.is_some() {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), T_MENU, 900, None);
+                    }
+                }
                 self.pressed = None;
                 self.engage_to = 0.0;
                 if self.cfg.auto_hide {
@@ -837,7 +1139,7 @@ impl Dock {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_HIDE);
                 }
-                if self.cfg.auto_hide && self.engage_to == 0.0 && !self.picker {
+                if self.cfg.auto_hide && self.engage_to == 0.0 && !self.picker && self.dmenu.is_none() {
                     self.hide_to = 1.0;
                     self.start_anim();
                 }
@@ -873,6 +1175,17 @@ impl Dock {
                     }
                 }
                 self.draw(gfx);
+                Some(LRESULT(0))
+            }
+            // p561: the glass right-click menu opens (or closes, when it is open)
+            WM_RBUTTONUP if !self.picker => {
+                if self.dmenu.is_some() {
+                    self.close_menu(gfx);
+                } else {
+                    let (x, y) = self.point(lp);
+                    let at = self.item_at(x, y);
+                    self.open_menu(gfx, at, x);
+                }
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP | WM_RBUTTONDOWN => Some(LRESULT(0)),
@@ -926,6 +1239,125 @@ impl Dock {
         let x = (lp.0 & 0xFFFF) as u16 as i16 as f32 / self.scale;
         let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / self.scale;
         (x, y)
+    }
+
+    /// p561: the menu's height (dips), while it is open.
+    fn menu_size(&self) -> Option<f32> {
+        let m = self.dmenu.as_ref()?;
+        let rows: usize = m.groups.iter().map(|g| g.len()).sum();
+        let n = m.groups.len() as f32;
+        Some(rows as f32 * MENU_ROW + n * 2.0 * MENU_IN + (n + 1.0) * MENU_PAD)
+    }
+
+    /// p561: where the menu is (window dips): above the dock, over the icon it is for.
+    fn menu_rect(&self) -> Option<Rect> {
+        let h = self.menu_size()?;
+        let m = self.dmenu.as_ref()?;
+        let (base, mag, gap, _) = self.sizes();
+        let (divider, _) = self.divider_flags();
+        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
+        let x = (m.x - MENU_W * 0.5).clamp(8.0, (self.win_w - MENU_W - 8.0).max(8.0));
+        Some(Rect::new(x, bar.y - 10.0 - h, MENU_W, h))
+    }
+
+    /// p561: the menu's row at (x, y) (window dips): its command.
+    fn menu_hit(&self, x: f32, y: f32) -> Option<u8> {
+        let mr = self.menu_rect()?;
+        let m = self.dmenu.as_ref()?;
+        let mut gy = mr.y + MENU_PAD;
+        for g in &m.groups {
+            for (k, row) in g.iter().enumerate() {
+                let r = Rect::new(
+                    mr.x + MENU_PAD + 4.0,
+                    gy + MENU_IN + k as f32 * MENU_ROW,
+                    mr.w - 2.0 * MENU_PAD - 8.0,
+                    MENU_ROW,
+                );
+                if r.contains(x, y) {
+                    return Some(row.0);
+                }
+            }
+            gy += g.len() as f32 * MENU_ROW + 2.0 * MENU_IN + MENU_PAD;
+        }
+        None
+    }
+
+    /// p561: opens the glass menu for item `at` (None: the dock itself), hanging over `x`.
+    fn open_menu(&mut self, gfx: &Gfx, at: Option<usize>, x: f32) {
+        let target = at
+            .and_then(|i| self.items.get(i))
+            .map(|it| (it.label.clone(), it.path.clone(), it.pinned, it.exe.clone(), it.hwnd));
+        let x = match at {
+            Some(i) => {
+                let (base, mag, gap, _) = self.sizes();
+                let (divider, _) = self.divider_flags();
+                let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0);
+                self.cells.iter().position(|c| *c == Some(i)).and_then(|k| lay.get(k)).map_or(x, |l| l.0 + l.1 * 0.5)
+            }
+            None => x,
+        };
+        let mut groups: Vec<Vec<(u8, char, String, bool)>> = Vec::new();
+        let mut hide_list = String::new();
+        if let Some((_, path, pinned, exe, w)) = &target {
+            let running = *w != 0;
+            let mut g1 = vec![if *pinned {
+                (1u8, '\u{E738}', "Remove from Dock".to_string(), false)
+            } else {
+                (1u8, '\u{ECC8}', "Keep in Dock".to_string(), false)
+            }];
+            let file = Path::new(if exe.is_empty() { path } else { exe })
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if running && !*pinned && !file.is_empty() {
+                let mut list = self.cfg.hide_apps.clone();
+                list.push(file.clone());
+                hide_list = items_value(&list);
+                g1.push((5, '\u{ED1A}', "Don't Show in Dock".to_string(), false));
+            }
+            if Path::new(path).exists() {
+                g1.push((6, '\u{E8B7}', "Show in File Explorer".to_string(), false));
+            }
+            groups.push(g1);
+            if running {
+                groups.push(vec![
+                    (7, '\u{ED1A}', "Hide".to_string(), false),
+                    (8, '\u{E896}', "Minimize All".to_string(), false),
+                    (9, '\u{E711}', "Close All Windows".to_string(), false),
+                ]);
+            }
+            groups.push(vec![
+                (3, '\u{E8B9}', "Change Icon…".to_string(), false),
+                (4, '\u{E7A7}', "Use Default Icon".to_string(), false),
+                (2, '\u{E71D}', "Add or Remove Apps…".to_string(), false),
+            ]);
+            if running {
+                let mut g4 = vec![(10, '\u{E7E8}', "Quit".to_string(), false)];
+                if !file.eq_ignore_ascii_case("explorer.exe") {
+                    g4.push((11, '\u{E783}', "Force Quit".to_string(), true));
+                }
+                groups.push(g4);
+            }
+        } else {
+            groups.push(vec![(2, '\u{E71D}', "Add or Remove Apps…".to_string(), false)]);
+        }
+        self.dmenu = Some(DockMenu { target, x, groups, hide_list });
+        self.place(gfx);
+        self.region_full = None;
+        self.set_region(true);
+        self.draw(gfx);
+    }
+
+    /// p561: closes the glass menu.
+    fn close_menu(&mut self, gfx: &Gfx) {
+        self.dmenu = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_MENU);
+        }
+        self.place(gfx);
+        self.region_full = None;
+        self.set_region(self.engage_to > 0.0);
+        self.draw(gfx);
     }
 
     /// What a right-click at `lp` landed on: (label, path, pinned).
@@ -982,6 +1414,19 @@ impl Dock {
 
     pub fn open_picker(&mut self, gfx: &Gfx) {
         self.apps = scan_start_menu();
+        // p561: Siri in the dock: Siri can be pinned like any app (its window opens from the dock)
+        self.apps.insert(
+            0,
+            with_key(Item {
+                label: "Siri".into(),
+                path: "siri:".into(),
+                exe: String::new(),
+                png: None,
+                pinned: false,
+                hwnd: 0,
+                key: String::new(),
+            }),
+        );
         self.scroll = 0;
         self.picker = true;
         self.hide_t = 0.0;
@@ -1120,7 +1565,7 @@ impl Dock {
         let (bw, bh) = ((bar.w * sc).round() as i32, (bar.h * sc).round() as i32);
         let prev = if self.glass.is_some() && self.glass_key == Some((bw, bh)) { self.glass_sum } else { 0 };
         let (sx, sy) = (self.win_px.0 + wx, self.win_px.1 + wy);
-        let (radius, tune) = (bar.h * 0.36 * sc, self.tune);
+        let (radius, tune) = (bar.h * 0.27 * sc, self.tune);
         let (tx, hwnd) = (self.glass_tx.clone(), self.hwnd.0 as isize);
         self.glass_busy = true;
         std::thread::spawn(move || {
@@ -1210,6 +1655,18 @@ impl Dock {
 
     fn activate(&mut self, i: usize) {
         let Some(it) = self.items.get(i) else { return };
+        // p561: Siri's icon opens the Siri window (outside the app's borrow)
+        if it.path.eq_ignore_ascii_case("siri:") {
+            MENU_JOB.with(|j| *j.borrow_mut() = Some((12, None, String::new())));
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_DOCK_CMD, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        // p561: an app hidden from the menu comes back
+        if it.hwnd != 0 && unhide_app(it.hwnd) {
+            return;
+        }
         if it.hwnd != 0 {
             // a minimized window pours back out of its icon (the genie effect), any other comes to the front
             if !crate::genie::restore(it.hwnd) {
@@ -1238,6 +1695,8 @@ impl Drop for Dock {
             if let Some(h) = self.hook.take() {
                 let _ = UnhookWinEvent(h);
             }
+            // p561: windows hidden from the menu come back
+            unhide_all();
             DOCK_HWND.store(0, Ordering::Relaxed);
             if self.cfg.hide_taskbar {
                 crate::taskbar::recover_taskbar();
@@ -1392,6 +1851,82 @@ fn parse_item(s: &str) -> Item {
         hwnd: 0,
         key: String::new(),
     })
+}
+
+/// p561: Siri's icon for the dock, made once (256 px): a dark rounded tile holding a dark glass orb, its lower half
+/// lit, a thin bright rim, and a wave of light across it from blue through white to orange and pink.
+fn siri_icon() -> ImageData {
+    static ICON: std::sync::OnceLock<ImageData> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        const N: usize = 256;
+        const STOPS: [(f32, [f32; 3]); 5] = [
+            (0.0, [0.35, 0.55, 1.0]),
+            (0.3, [0.80, 0.88, 1.0]),
+            (0.5, [1.0, 1.0, 1.0]),
+            (0.7, [1.0, 0.70, 0.40]),
+            (1.0, [1.0, 0.45, 0.55]),
+        ];
+        let nf = N as f32;
+        let mut px = vec![0u8; N * N * 4];
+        for y in 0..N {
+            for x in 0..N {
+                let (u, v) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
+                // the tile: a rounded square, a little lighter at the top, with a faint lit edge
+                let r0 = 0.225;
+                let dx = ((u - 0.5).abs() - (0.5 - r0)).max(0.0);
+                let dy = ((v - 0.5).abs() - (0.5 - r0)).max(0.0);
+                let d = ((dx * dx + dy * dy).sqrt() - r0) * nf;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let rim = (1.0 - (d + 1.0).abs()).clamp(0.0, 1.0) * (0.10 + 0.12 * (1.0 - v));
+                let mut col = [0.13 - 0.07 * v + rim, 0.13 - 0.07 * v + rim, 0.14 - 0.07 * v + rim];
+                // the orb
+                let (cx, cy, rad) = (0.5f32, 0.5f32, 0.39f32);
+                let rr = ((u - cx).powi(2) + (v - cy).powi(2)).sqrt() / rad;
+                if rr < 1.0 {
+                    let oc = ((1.0 - rr) * nf * rad).clamp(0.0, 1.0);
+                    let (xx, yy) = ((u - cx) / rad, (v - cy) / rad);
+                    let wave = 0.10 * (xx * 2.6 + 0.4).sin();
+                    let g = 0.06 + 0.08 * rr.powi(3);
+                    let below = ((yy - wave) / 0.9).clamp(0.0, 1.0);
+                    let low = (0.10 + 0.32 * below.powf(0.8) * (1.0 - 0.35 * rr.powi(4)))
+                        * ((yy - wave) / 0.08).clamp(0.0, 1.0);
+                    let ang = (v - cy).atan2(u - cx);
+                    let (c1, c2) = ((ang - 2.3).cos().max(0.0), (ang + 1.6).cos().max(0.0));
+                    let ring =
+                        (-((1.0 - rr) * nf * rad / 1.6).powi(2)).exp() * (0.35 + 0.55 * c1 * c1 + 0.35 * c2 * c2);
+                    let glow = (-((1.0 - rr) * nf * rad / 9.0).powi(2)).exp() * 0.10;
+                    let band = (-((yy - wave) / 0.055).powi(2)).exp() * (1.0 - xx.abs().powf(2.2)).clamp(0.0, 1.0);
+                    let haze = (-((yy - wave) / 0.16).powi(2)).exp() * (1.0 - xx * xx).clamp(0.0, 1.0) * 0.18;
+                    let spec = (-(((u - 0.37) / 0.10).powi(2) + ((v - 0.30) / 0.05).powi(2))).exp() * 0.10;
+                    let t = ((xx + 1.0) / 2.0).clamp(0.0, 1.0);
+                    let mut bc = STOPS[4].1;
+                    for w in STOPS.windows(2) {
+                        if t <= w[1].0 {
+                            let s = (t - w[0].0) / (w[1].0 - w[0].0);
+                            bc = [0, 1, 2].map(|k| w[0].1[k] * (1.0 - s) + w[1].1[k] * s);
+                            break;
+                        }
+                    }
+                    let base = [g + low, g + low, g * 1.03 + low * 1.02];
+                    for k in 0..3 {
+                        let o = base[k] + bc[k] * (band * 0.95 + haze) + ring + glow + spec;
+                        col[k] = col[k] * (1.0 - oc) + o * oc;
+                    }
+                }
+                let i = (y * N + x) * 4;
+                let ch = |c: f32| ((c.clamp(0.0, 1.0) * cov * 255.0) + 0.5) as u8;
+                px[i] = ch(col[2]);
+                px[i + 1] = ch(col[1]);
+                px[i + 2] = ch(col[0]);
+                px[i + 3] = (cov * 255.0 + 0.5) as u8;
+            }
+        }
+        ImageData::from_pbgra(N as u32, N as u32, px)
+    })
+    .clone()
 }
 
 fn with_key(mut it: Item) -> Item {
@@ -1650,6 +2185,10 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
             }
         }
     }
+    // (p561: Siri's own icon, unless one was chosen for it)
+    if it.path.eq_ignore_ascii_case("siri:") {
+        return Some(siri_icon());
+    }
     // (no picture of its own: the shell's icon, remembered as plain, so the launcher can show it as clear glass)
     let img = dragdrop::thumbnail(&it.path, 128);
     if let Some(i) = &img {
@@ -1797,7 +2336,8 @@ thread_local! {
 fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<(isize, u32)>);
-        if is_app_window(h) {
+        // (p561: and the windows hidden from the dock's menu, so their app stays in the dock)
+        if is_app_window(h) || is_hidden(h.0 as isize) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
             out.push((h.0 as isize, pid));
@@ -2060,6 +2600,8 @@ pub fn installed_apps() -> Vec<(String, String)> {
 
 /// The right-click menu: keep / remove the app under the pointer, or add any app. Runs outside the
 /// app borrow because the menu and the picker wait for the user.
+// (p561: Windows' plain menu, kept in case it is wanted again; the glass menu took its place)
+#[allow(dead_code)]
 fn context_menu(hwnd: HWND, lp: LPARAM) {
     let target = crate::window::with_app(|a| a.dock_menu_target(lp)).flatten();
     let cmd = unsafe {
@@ -2125,8 +2667,12 @@ fn context_menu(hwnd: HWND, lp: LPARAM) {
 }
 
 extern "system" fn dock_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_RBUTTONUP {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context_menu(hwnd, lp)));
+    // p561: the glass menu's chosen row is done here, outside the app's borrow
+    if msg == WM_DOCK_CMD {
+        if let Some((cmd, target, hide_list)) = MENU_JOB.with(|j| j.borrow_mut().take()) {
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| menu_command(hwnd, cmd, target, hide_list)));
+        }
         return LRESULT(0);
     }
     let r = std::panic::catch_unwind(|| crate::window::with_app(|a| a.dock_message(msg, wp, lp)).flatten());

@@ -941,7 +941,8 @@ const LIT: [(f32, Color); 6] = [
 ];
 
 /// The corner radius of every card (dips), how often the glass timer looks (ms).
-const CORNER: f32 = 22.0;
+// (p561: rounder, as Apple's widgets)
+const CORNER: f32 = 28.0;
 const GLASS_MS: u32 = 500;
 
 /// The look of the glass edge: a wide band (about a quarter of a small card) that pulls the wallpaper in strongly
@@ -2377,7 +2378,7 @@ fn glass_button(p: &mut Painter, z: Rect, rad: f32) {
     } else {
         p.fill_rounded(z, rad, wa(0.24));
     }
-    p.glass_rim(z, rad, 0.6, (-0.15, -0.99));
+    p.glass_rim(z, rad, 0.6, (-0.55, -0.84));
 }
 
 fn siri(p: &mut Painter, size: u8, r: Rect) {

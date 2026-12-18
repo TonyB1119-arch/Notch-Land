@@ -49,6 +49,9 @@ const FOOT: f32 = 84.0;
 const CHIPS: f32 = 44.0;
 /// The height of the pictures that go with an answer.
 const PIC_H: f32 = 104.0;
+/// p561: the side list: the window's width with it, and the list's own width (in dips).
+const SPLIT_W: f32 = 940.0;
+const SIDE_W: f32 = 372.0;
 
 /// One question and its answer.
 struct Turn {
@@ -82,6 +85,10 @@ struct Hot {
     back: Option<Rect>,
     search: Option<Rect>,
     compose: Option<Rect>,
+    /// p561: the side list: each card and its delete button (with the chat's place), and its search button.
+    side_rows: Vec<(Rect, usize)>,
+    side_dels: Vec<(Rect, usize)>,
+    side_search: Option<Rect>,
 }
 
 struct Win {
@@ -115,6 +122,13 @@ struct Win {
     grow_at: Instant,
     /// The newest answer wiping in: its turn and when it began.
     reveal: Option<(usize, Instant)>,
+    /// p561: the side list: shown (a wide window), the saved chats in it, how far it is scrolled, and its search.
+    split: bool,
+    side: Vec<super::SavedChat>,
+    side_scroll: f32,
+    side_max: f32,
+    side_q: String,
+    side_search: bool,
 }
 
 thread_local! {
@@ -191,8 +205,11 @@ pub fn open(
     };
     let sc = scale.max(0.5);
     let (ax, ay, aw, ah) = work_area();
+    // p561: the side list: a screen wide enough gets the wide window, conversations at the left
+    let split = aw as f32 / sc >= SPLIT_W + 60.0;
+    let w_dips = if split { SPLIT_W } else { WIN_W };
     let h_dips = WIN_H.min((ah as f32 / sc) * 0.92);
-    let (px, py) = ((WIN_W * sc).round() as i32, (h_dips * sc).round() as i32);
+    let (px, py) = ((w_dips * sc).round() as i32, (h_dips * sc).round() as i32);
     let (x, y) = (ax + (aw - px) / 2, ay + (ah - py) / 2);
     let Ok(hwnd) = create_window(x, y, px, py) else { return };
     // the card's spot in the window's own dips (the window grows out of it)
@@ -217,7 +234,7 @@ pub fn open(
         host,
         res,
         scale: sc,
-        w: WIN_W,
+        w: w_dips,
         h: h_dips,
         cfg: cfg.clone(),
         turns,
@@ -238,12 +255,21 @@ pub fn open(
         from,
         grow_at: Instant::now(),
         reveal: None,
+        split,
+        side: Vec::new(),
+        side_scroll: 0.0,
+        side_max: 0.0,
+        side_q: String::new(),
+        side_search: false,
     };
     if chats {
         win.show_list();
     }
     // what the card brought along is saved right away (it may be a chat that was never saved)
     win.keep();
+    if win.split {
+        win.side = super::chats_load();
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -373,10 +399,17 @@ impl Win {
                     let _ = ScreenToClient(self.hwnd, &mut pt);
                 }
                 let (x, y) = (pt.x as f32 / self.scale, pt.y as f32 / self.scale);
-                let on_button = [self.hot.close, self.hot.fresh, self.hot.chats, self.hot.back]
-                    .iter()
-                    .flatten()
-                    .any(|r| r.contains(x, y));
+                let on_button = [
+                    self.hot.close,
+                    self.hot.fresh,
+                    self.hot.chats,
+                    self.hot.back,
+                    self.hot.compose,
+                    self.hot.side_search,
+                ]
+                .iter()
+                .flatten()
+                .any(|r| r.contains(x, y));
                 // the header is a handle: Windows moves the window itself
                 (Some(LRESULT(if y < HEAD && !on_button { 2 } else { 1 })), false)
             }
@@ -393,6 +426,32 @@ impl Win {
                 }
                 if self.hot.close.is_some_and(|r| r.contains(x, y)) {
                     return (Some(LRESULT(0)), true);
+                }
+                // p561: the side list: a new chat, its search, and its cards
+                if self.split {
+                    if self.hot.compose.is_some_and(|r| r.contains(x, y)) {
+                        super::btn_fire("s-new");
+                        self.fresh();
+                        self.draw(gfx);
+                        return (Some(LRESULT(0)), false);
+                    }
+                    if self.hot.side_search.is_some_and(|r| r.contains(x, y)) {
+                        super::btn_fire("s-search");
+                        self.side_search = !self.side_search;
+                        self.side_q.clear();
+                        self.side_scroll = 0.0;
+                        self.draw(gfx);
+                        return (Some(LRESULT(0)), false);
+                    }
+                    if x < SIDE_W && y > HEAD {
+                        if let Some(&(_, i)) = self.hot.side_dels.iter().find(|(r, _)| r.contains(x, y)) {
+                            self.delete_side(i);
+                        } else if let Some(&(_, i)) = self.hot.side_rows.iter().find(|(r, _)| r.contains(x, y)) {
+                            self.load_side(i);
+                        }
+                        self.draw(gfx);
+                        return (Some(LRESULT(0)), false);
+                    }
                 }
                 if self.hot.back.is_some_and(|r| r.contains(x, y)) {
                     super::btn_fire("s-back");
@@ -461,6 +520,18 @@ impl Win {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                // p561: over the side list, the list scrolls
+                if self.split {
+                    let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                    unsafe {
+                        let _ = ScreenToClient(self.hwnd, &mut pt);
+                    }
+                    if (pt.x as f32 / self.scale) < SIDE_W {
+                        self.side_scroll = (self.side_scroll - delta * 64.0).clamp(0.0, self.side_max);
+                        self.draw(gfx);
+                        return (Some(LRESULT(0)), false);
+                    }
+                }
                 self.scroll = (self.scroll - delta * 64.0).clamp(0.0, self.max_scroll);
                 self.stick = self.scroll >= self.max_scroll - 1.0;
                 self.draw(gfx);
@@ -468,6 +539,28 @@ impl Win {
             }
             WM_CHAR => {
                 let c = char::from_u32(wp.0 as u32).unwrap_or('\0');
+                // p561: typing while the side list searches goes to its search (Enter opens the first one found)
+                if self.split && self.side_search {
+                    match c {
+                        '\r' => {
+                            if let Some(&i) = self.side_shown().first() {
+                                self.load_side(i);
+                                self.side_search = false;
+                                self.side_q.clear();
+                            }
+                        }
+                        '\u{8}' => {
+                            self.side_q.pop();
+                        }
+                        c if !c.is_control() && self.side_q.chars().count() < 100 => {
+                            self.side_q.push(c);
+                            self.side_scroll = 0.0;
+                        }
+                        _ => {}
+                    }
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 // typing over the list of conversations searches it
                 if self.list.is_some() && !self.search && !c.is_control() {
                     self.search = true;
@@ -492,6 +585,13 @@ impl Win {
                 let vk = wp.0 as u16;
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 if vk == VK_ESCAPE.0 {
+                    // p561: Esc ends the side list's search first
+                    if self.split && self.side_search {
+                        self.side_search = false;
+                        self.side_q.clear();
+                        self.draw(gfx);
+                        return (Some(LRESULT(0)), false);
+                    }
                     if self.search {
                         self.search = false;
                         self.input.clear();
@@ -633,10 +733,20 @@ impl Win {
             self.chat_id = super::chat_now();
         }
         super::chat_save(self.chat_id, &turns);
+        // p561: the side list shows it at once
+        if self.split {
+            self.side = super::chats_load();
+        }
     }
 
     /// Show the list of saved chats (read from the file now; the newest first).
     fn show_list(&mut self) {
+        // p561: the side list already shows them
+        if self.split {
+            self.side = super::chats_load();
+            self.side_scroll = 0.0;
+            return;
+        }
         self.list = Some(super::chats_load());
         self.search = false;
         self.scroll = 0.0;
@@ -675,6 +785,59 @@ impl Win {
                 *k = (0, Vec::new());
             }
         });
+    }
+
+    /// p561: the side list: go on with one of its chats.
+    fn load_side(&mut self, i: usize) {
+        let Some(c) = self.side.get(i).cloned() else { return };
+        if let Some(p) = self.pending.take() {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.turns = c.turns.into_iter().map(|(q, a)| Turn { q, a, err: false, files: 0 }).collect();
+        self.chat_id = c.id;
+        self.list = None;
+        self.scroll = 0.0;
+        self.stick = true;
+    }
+
+    /// p561: the side list: delete one of its chats (the one open now is emptied with it).
+    fn delete_side(&mut self, i: usize) {
+        let Some(id) = self.side.get(i).map(|c| c.id) else { return };
+        super::chat_delete(id);
+        self.side.retain(|c| c.id != id);
+        if id == self.chat_id {
+            if let Some(p) = self.pending.take() {
+                p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.turns.clear();
+            self.chat_id = 0;
+        }
+        KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 == id {
+                *k = (0, Vec::new());
+            }
+        });
+    }
+
+    /// p561: the side list's chats that show: all, or those that match what is typed in its search.
+    fn side_shown(&self) -> Vec<usize> {
+        let q = self.side_q.trim().to_lowercase();
+        if !self.side_search || q.is_empty() {
+            return (0..self.side.len()).collect();
+        }
+        self.side
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.title.to_lowercase().contains(&q)
+                    || c.turns.first().is_some_and(|(a, b)| {
+                        a.to_lowercase().contains(&q)
+                            || b.chars().take(400).collect::<String>().to_lowercase().contains(&q)
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Ask what is typed, with the turns before it as the context.
@@ -819,7 +982,8 @@ impl Win {
         // the round buttons are lenses of clear glass (a very light blur of their own, bent at the edge, and white light on
         // the rim) once the window has grown
         let mut lens: Vec<(Rect, f32)> = Vec::new();
-        if gt >= 0.999 {
+        // (p561: beside the side list the buttons are dark glass over the window, not lenses)
+        if gt >= 0.999 && !self.split {
             let listing = self.list.is_some();
             if !listing || !self.turns.is_empty() {
                 lens.push((Rect::centered(34.0, 30.0, 36.0, 36.0), 18.0));
@@ -854,6 +1018,8 @@ impl Win {
         let mut max_scroll = self.max_scroll;
         let mut scroll = self.scroll;
         let shown = self.shown();
+        let side_shown = self.side_shown();
+        let (mut side_max, mut side_scroll) = (self.side_max, self.side_scroll);
         for t in self.turns.iter().rev().take(6) {
             for g in super::pic_tags(&t.a) {
                 super::pic_request(&g, self.hwnd);
@@ -887,6 +1053,22 @@ impl Win {
             }
             super::lit_rim(&mut p, body, body_r, 0.7);
             edge_glow(&mut p, body, body_r, 0.4 + 0.6 * gt);
+            // p561: the side list's own shade, and a hairline between it and the chat
+            if self.split {
+                p.push_clip(body);
+                let rc = p.push_round_clip(body, body_r);
+                p.fill_rect(
+                    Rect::new(body.x, body.y, (SIDE_W.min(body.right()) - body.x).max(0.0), body.h),
+                    Color::white(0.035),
+                );
+                if body.right() > SIDE_W {
+                    p.line(SIDE_W, body.y + 14.0, SIDE_W, body.bottom() - 14.0, 1.0, Color::white(0.09));
+                }
+                if rc {
+                    p.pop_round_clip();
+                }
+                p.pop_clip();
+            }
             if ca > 0.001 {
                 p.alpha = ca;
                 p.push_clip(body);
@@ -894,6 +1076,22 @@ impl Win {
                 let mut rounded = p.push_round_clip(body, body_r);
                 let listing = self.list.is_some();
                 let white = Color::white(0.96);
+                // p561: the side list
+                if self.split {
+                    (side_max, side_scroll) = side_panel(
+                        &mut p,
+                        &self.side,
+                        &side_shown,
+                        if self.turns.is_empty() { 0 } else { self.chat_id },
+                        self.side_search,
+                        &self.side_q,
+                        side_scroll,
+                        h,
+                        pulse,
+                        self.hwnd,
+                        &mut hot,
+                    );
+                }
 
                 if let Some(list) = &self.list {
                     // -- Conversations (macOS 27): a big title, then the chats as tall squircle cards in two columns
@@ -1078,6 +1276,12 @@ impl Win {
                     }
                 } else {
                     // -- the chat: what was asked in grey bubbles at the right, the answers as plain text ---------
+                    // p561: beside the side list, the chat is the window's right-hand part
+                    let (w, body) =
+                        if self.split { (w - SIDE_W, Rect::new(0.0, 0.0, w - SIDE_W, h)) } else { (w, body) };
+                    if self.split {
+                        p.set_local(1.0, 0.0, 0.0, SIDE_W, 0.0);
+                    }
                     let foot = FOOT + if self.atts.is_empty() { 0.0 } else { CHIPS };
                     let area = Rect::new(24.0, HEAD, w - 48.0, (h - HEAD - foot).max(10.0));
                     let bub_one = TextStyle::new(14.0, Color::white(0.96));
@@ -1294,6 +1498,18 @@ impl Win {
                         );
                         S_SCREEN_BTN.with(|b| b.set(Some(Rect::centered(bx, by, 32.0, 32.0))));
                     }
+                    // p561: back to the window's own place (and the chat's buttons with it)
+                    if self.split {
+                        p.reset_local();
+                        let sh = |r: Rect| Rect::new(r.x + SIDE_W, r.y, r.w, r.h);
+                        hot.send = hot.send.map(sh);
+                        hot.plus = hot.plus.map(sh);
+                        hot.chips = hot.chips.iter().map(|r| sh(*r)).collect();
+                        for c in hot.copies.iter_mut() {
+                            c.0 = sh(c.0);
+                        }
+                        S_SCREEN_BTN.with(|b| b.set(b.get().map(sh)));
+                    }
                 }
 
                 // -- the top: back at the left (to the conversations, or back to the chat), close at the right --
@@ -1311,7 +1527,18 @@ impl Win {
                         p.alpha = base;
                     }
                 }
-                if !listing || !self.turns.is_empty() {
+                // p561: beside the side list: a new chat at the top left of the chat (no back: the list is always there)
+                if self.split {
+                    let nb = Rect::centered(SIDE_W + 34.0, 30.0, 36.0, 36.0);
+                    glass_btn(&mut p, nb, false);
+                    let na = super::btn_age("s-new");
+                    let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
+                    let prev = p.push_rotate(wig, nb.cx(), nb.cy());
+                    p.icon(Icon::Edit, grow_r(nb.inset(10.5), super::btn_press(na)), white);
+                    p.pop_local(prev);
+                    hot.compose = Some(nb.expand(4.0));
+                }
+                if !self.split && (!listing || !self.turns.is_empty()) {
                     let back = Rect::centered(34.0, 30.0, 36.0, 36.0);
                     glass_btn(&mut p, back, false);
                     // back: the arrow nudges the way it goes
@@ -1336,6 +1563,8 @@ impl Win {
         self.hot = hot;
         self.max_scroll = max_scroll;
         self.scroll = scroll;
+        self.side_max = side_max;
+        self.side_scroll = side_scroll;
     }
 
     /// The conversations that show: all of them, or those that match what is typed while searching (the title and
@@ -1358,6 +1587,159 @@ impl Win {
             .map(|(i, _)| i)
             .collect()
     }
+}
+
+/// p561: the side list of the Siri window (as Apple's): the conversations as cards in two columns, each with when it
+/// was, its title in bold, and its first picture (or the start of its answer); the open one ringed in blue; the list's
+/// title and its search at the top. Returns how far it can scroll and how far it is scrolled.
+#[allow(clippy::too_many_arguments)]
+fn side_panel(
+    p: &mut Painter,
+    side: &[super::SavedChat],
+    shown: &[usize],
+    open_id: u64,
+    searching: bool,
+    q: &str,
+    scroll: f32,
+    h: f32,
+    pulse: f32,
+    hwnd: HWND,
+    hot: &mut Hot,
+) -> (f32, f32) {
+    const GAP: f32 = 10.0;
+    const PAD: f32 = 14.0;
+    let white = Color::white(0.96);
+    p.text("Siri", Rect::new(22.0, 10.0, 160.0, 40.0), &TextStyle::new(22.0, white).weight(700));
+    let sb = Rect::centered(SIDE_W - 34.0, 30.0, 36.0, 36.0);
+    glass_btn(p, sb, searching);
+    let sa = super::btn_age("s-search");
+    magnifier(p, sb.cx(), sb.cy(), 0.85 * super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35)), white);
+    hot.side_search = Some(sb.expand(4.0));
+    let mut top = HEAD + 2.0;
+    if searching {
+        let fr = Rect::new(PAD, HEAD, SIDE_W - PAD * 2.0, 36.0);
+        p.fill_rounded(fr, 18.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
+        super::rim(p, fr, 18.0, 0.8);
+        let ir = Rect::new(fr.x + 14.0, fr.y, fr.w - 28.0, fr.h);
+        if q.is_empty() {
+            p.text("Search", ir, &TextStyle::new(14.0, Color::white(0.42)));
+            super::caret(p, ir.x - 1.0, fr.cy(), 18.0, pulse);
+        } else {
+            let st = TextStyle::new(14.0, Color::white(0.96));
+            let s = super::tail(q, 26);
+            let (qw, _) = p.measure(&s, &st);
+            p.text(&s, ir, &st);
+            super::caret(p, ir.x + qw.min(ir.w) + 1.5, fr.cy(), 18.0, pulse);
+        }
+        top += 44.0;
+    }
+    let area = Rect::new(PAD, top, SIDE_W - PAD * 2.0, (h - top).max(10.0));
+    let cw = ((area.w - GAP) * 0.5).floor();
+    // (the cards' heights come from how long their words are, not from laying the words out: a long list stays cheap)
+    let lines =
+        |s: &str, px: f32, most: f32| ((s.chars().count() as f32 * px / (cw - 24.0).max(20.0)).ceil()).clamp(1.0, most);
+    let mut lay: Vec<(Rect, usize, Option<String>)> = Vec::with_capacity(shown.len());
+    let mut col_y = [0.0f32, 0.0];
+    for &i in shown {
+        let c = &side[i];
+        let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
+        let tl = lines(&c.title, 8.6, 4.0);
+        let extra = if tag.is_some() {
+            8.0 + cw * 0.78
+        } else {
+            let n = c.turns.first().map(|(_, a)| a.chars().count().min(150)).unwrap_or(0);
+            let pl = ((n as f32 * 6.2 / (cw - 24.0).max(20.0)).ceil()).clamp(0.0, 5.0);
+            if pl > 0.0 {
+                8.0 + pl * 15.0
+            } else {
+                0.0
+            }
+        };
+        let ch = (36.0 + tl * 19.0 + extra + 14.0).max(cw * 0.9);
+        let k = if col_y[1] < col_y[0] { 1 } else { 0 };
+        lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
+        col_y[k] += ch + GAP;
+    }
+    let total = col_y[0].max(col_y[1]) + 28.0;
+    let max = (total - area.h).max(0.0);
+    let scroll = scroll.clamp(0.0, max);
+    if shown.is_empty() {
+        let (big, small) = if searching && !q.trim().is_empty() {
+            ("No results", "Try other words.")
+        } else {
+            ("No conversations yet", "Every chat with Siri is kept here.")
+        };
+        let cy = area.y + area.h * 0.40;
+        p.text(
+            big,
+            Rect::new(area.x, cy - 24.0, area.w, 24.0),
+            &TextStyle::new(16.0, Color::white(0.80)).semibold().center(),
+        );
+        p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.42)).center());
+    }
+    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
+    let prev_st = TextStyle::new(12.0, Color::white(0.50)).top().wrap();
+    let when_st = TextStyle::new(11.0, Color::white(0.45)).semibold();
+    p.push_clip(area);
+    // (pictures are only asked for while their card shows, a few at a time)
+    let mut asked = 0;
+    for (lr, i, tag) in &lay {
+        let r = Rect::new(area.x + lr.x, area.y + lr.y - scroll, lr.w, lr.h);
+        // only what shows is drawn (a long list stays cheap)
+        if r.y > area.bottom() || r.bottom() < area.y {
+            continue;
+        }
+        let c = &side[*i];
+        p.fill_rounded(r, 22.0, Color::white(0.075));
+        super::rim(p, r, 22.0, 0.6);
+        if c.id == open_id {
+            p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
+        }
+        p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
+        let th = lines(&c.title, 8.6, 4.0) * 19.0;
+        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (r.h - 40.0).max(1.0));
+        p.push_clip(inner);
+        p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
+        p.pop_clip();
+        let by = r.y + 30.0 + th + 8.0;
+        let below = Rect::new(r.x + 8.0, by, r.w - 16.0, (r.bottom() - 8.0 - by).max(0.0));
+        match tag {
+            Some(g) => {
+                if asked < 6 {
+                    super::pic_request(g, hwnd);
+                    asked += 1;
+                }
+                match super::pic_ready(g) {
+                    Some(img) => p.image(&img, below, 16.0, 1.0),
+                    None => p.fill_rounded(below, 16.0, Color::white(0.05)),
+                }
+            }
+            None => {
+                if let Some((_, a)) = c.turns.first() {
+                    let pv = preview(a);
+                    p.push_clip(below);
+                    p.text(&pv, Rect::new(below.x + 4.0, below.y, below.w - 8.0, below.h + 40.0), &prev_st);
+                    p.pop_clip();
+                }
+            }
+        }
+        let del = Rect::centered(r.right() - 17.0, r.y + 18.0, 22.0, 22.0);
+        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28));
+        hot.side_dels.push((del.expand(2.0), *i));
+        hot.side_rows.push((r, *i));
+    }
+    p.pop_clip();
+    // the list fades out at the bottom
+    let fade = Rect::new(0.0, h - 56.0, SIDE_W, 56.0);
+    if let Some(g) = p.path(|b| super::rr(b, fade, 0.0)) {
+        p.fill_geometry_vgrad(
+            &g,
+            fade.y,
+            fade.bottom(),
+            &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)), (1.0, Color::rgba(0.02, 0.02, 0.025, 0.85))],
+        );
+    }
+    (max, scroll)
 }
 
 /// Which day group a chat goes under (iOS 27 groups the conversations by how long ago they were).

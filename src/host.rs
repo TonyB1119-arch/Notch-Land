@@ -788,6 +788,8 @@ impl Host {
         }
         // the live picture follows the pieces at once, even while the screen behind stands still
         crate::glasscap::flush();
+        // p561: and the glass's changes go to the screen in the same frame as the window's drawing
+        self.commit_now();
     }
 
     /// p559: some live glass of this window is still waiting to be drawn for the first time.
@@ -811,6 +813,12 @@ impl Host {
     /// p558: the window shows another panel: its pieces of live glass are new ones (each waits until it is drawn).
     pub fn glass_new(&self) {
         crate::glasscap::renew(self._root.as_raw() as usize);
+    }
+
+    /// p561: this frame's changes to the glass go to the screen now, with the window's own drawing (left alone, Windows
+    /// put them there only once the app had a quiet moment: during an animation, the glass stood still for a few frames).
+    pub fn commit_now(&self) {
+        let _ = self.compositor.RequestCommitAsync();
     }
 
     /// The window moved (a widget being dragged): its live glass looks at the screen where the window is now.

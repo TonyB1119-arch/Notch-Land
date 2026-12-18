@@ -3427,6 +3427,18 @@ impl<'a> Painter<'a> {
     }
 }
 
+/// p561: the error function (Abramowitz and Stegun 7.1.26, good to about 1e-7), for the rim's hairline.
+fn rim_erf(x: f32) -> f32 {
+    let s = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0
+        - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_8) * t - 0.284_496_72) * t + 0.254_829_6)
+            * t
+            * (-x * x).exp();
+    s * y
+}
+
 /// The glass rims kept (see `Painter::glass_rim`): by corner, the picture, its size, its middle, how far it reaches
 /// outside the shape and when last used.
 type BevelCache = HashMap<(u32, u32, u32, u32, u32), (ID2D1Bitmap1, usize, usize, usize, u64)>;
@@ -3572,31 +3584,26 @@ pub(crate) fn bevel_pixels(
             // (turned back for a mirrored corner)
             let (nx, ny) = (nx * fx, ny * fy);
             let f = nx * lx + ny * ly;
-            let front = f.max(0.0).powf(2.0);
-            let back = (-f).max(0.0).powf(2.0);
-            let side = 1.0 - front.max(back);
+            // p561: one unbroken hairline: a soft line about half a px wide, each pixel taking the share of it that
+            // it covers across the edge (so on a curve it never breaks up into dots), lit all the way round and
+            // brightest where the edge faces the light (the top left) and on the far side (the bottom right), as on
+            // Apple's glass; no dark line
+            let w = line_w * 0.47;
+            let c0 = 0.55 * px1;
+            let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
+            let fs = f.max(0.0).powi(3);
+            let bs = (-f).max(0.0).powi(3);
             let din = sd.max(0.0);
-            // (measured from Apple's Control Center) a line of light about one px wide right at the edge, bright where
-            // the edge faces the light and on the far side; a soft glow inside it that fades over about six px,
-            // strongest on the far side; and where the light does not reach, a faint dark line instead, so the
-            // outline never has a gap
-            let line = (-((din - 0.6 * px1) / line_w).powi(2)).exp();
-            let glow = if din < band { (1.0 - din / band).powi(2) } else { 0.0 };
-            let lit = line * (0.34 * front + 0.36 * back) + glow * (0.01 + 0.08 * front + 0.20 * back);
-            let dk = line * 0.24 * side * side;
+            let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
+            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * (0.015 + 0.05 * fs + 0.07 * bs);
             // colour: a touch cool where it faces the light, a touch warm on the far side
-            let wsum = front + back + 1e-4;
-            let tint = [
-                (0.95 * front + 1.0 * back) / wsum,
-                (0.98 * front + 0.97 * back) / wsum,
-                (1.0 * front + 0.93 * back) / wsum,
-            ];
-            let tw = (front + back).min(1.0);
+            let wsum = fs + bs + 1e-4;
+            let tw = (fs + bs).min(1.0);
+            let tint = [(0.95 * fs + 1.0 * bs) / wsum, (0.98 * fs + 0.97 * bs) / wsum, (1.0 * fs + 0.93 * bs) / wsum];
             let col = [1.0 - tw + tw * tint[0], 1.0 - tw + tw * tint[1], 1.0 - tw + tw * tint[2]];
-            // the light is mostly added to what is behind (so it takes on its colour: light blue over blue), only
-            // partly laid over it; the dark line is laid over
-            let aw = (lit * cov).clamp(0.0, 1.0);
-            let at = (aw * 0.30 + (dk * cov).clamp(0.0, 1.0) * (1.0 - aw)).clamp(0.0, 1.0);
+            // the light is mostly added to what is behind (so it takes on its colour), only partly laid over it
+            let aw = lit.clamp(0.0, 1.0);
+            let at = (aw * 0.38).clamp(0.0, 1.0);
             let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
             out[yy * n + xx] = (to8(at) << 24) | (to8(col[0] * aw) << 16) | (to8(col[1] * aw) << 8) | to8(col[2] * aw);
         }
