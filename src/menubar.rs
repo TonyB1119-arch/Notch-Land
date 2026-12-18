@@ -4895,10 +4895,14 @@ impl MenuBar {
                 Some(LRESULT(0))
             }
             WM_FRAME => {
-                FRAME_PENDING.store(false, Ordering::Relaxed);
+                // p562: the next frame is asked for only once this one is done, so between frames the app is idle for a
+                // moment: Windows puts the glass's changes on the screen then (and runs the app's timers). Asked for at
+                // once, a frame that took longer than the screen's refresh left the app never idle during an animation,
+                // and the glass stood still until it ended.
                 if self.anim_on {
                     self.step(gfx);
                 }
+                FRAME_PENDING.store(false, Ordering::Relaxed);
                 Some(LRESULT(0))
             }
             WM_RIMS => {

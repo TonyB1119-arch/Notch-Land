@@ -786,6 +786,8 @@ impl Host {
             };
             bend_piece(&c, key, i, g, r, rad, op, amt, style);
         }
+        // p562: waiting live glass that is drawn now shows this frame (not only at the timer's next tick)
+        unsafe { cap_check() };
         // the live picture follows the pieces at once, even while the screen behind stands still
         crate::glasscap::flush();
         // p561: and the glass's changes go to the screen in the same frame as the window's drawing
@@ -1504,6 +1506,12 @@ fn cap_unwait(key: usize, idx: usize) {
 }
 
 unsafe extern "system" fn cap_tick(_h: HWND, _m: u32, _id: usize, _t: u32) {
+    cap_check();
+}
+
+/// p562: looked at every frame as well as by the timer (Windows holds timers back while the app is busy with an
+/// animation): the live layers that were waiting and are drawn now show at once.
+unsafe fn cap_check() {
     let left = CAP_WAIT.with(|w| {
         let mut w = w.borrow_mut();
         w.retain(|(key, idx, v, sv, t0)| {

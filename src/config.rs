@@ -646,6 +646,12 @@ pub struct LauncherCfg {
     pub glass_fringe: f32,
     /// Apple's Liquid Glass: how much every piece of live glass blurs (x the usual, 0 - 3; 0 = no blur).
     pub glass_blur_k: f32,
+    /// p562: four blur sliders: the live glass's blur for the dock, the menu bar (with Control Center, its menus and the
+    /// widgets panel), the desktop widgets, and the launcher (with Siri), each times `glass_blur_k` (0 - 2; 1 = as it is).
+    pub lg_blur_dock: f32,
+    pub lg_blur_bar: f32,
+    pub lg_blur_desk: f32,
+    pub lg_blur_launcher: f32,
     /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
     pub glass_tint_hue: f32,
     pub glass_tint: f32,
@@ -717,6 +723,10 @@ impl Default for LauncherCfg {
             glass_stretch: 1.0,
             glass_fringe: 0.35,
             glass_blur_k: 1.0,
+            lg_blur_dock: 1.0,
+            lg_blur_bar: 1.0,
+            lg_blur_desk: 1.0,
+            lg_blur_launcher: 1.0,
             glass_tint_hue: 210.0,
             glass_tint: 0.0,
             glass_jelly: 1.0,

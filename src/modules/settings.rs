@@ -444,7 +444,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 72] = [
+const DOCK_MAP: [(u8, u8); 76] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -518,6 +518,11 @@ const DOCK_MAP: [(u8, u8); 72] = [
     (2, 8),
     // p556: glass that screenshots can see
     (3, 17),
+    // p562: four blur sliders
+    (2, 9),
+    (2, 10),
+    (2, 11),
+    (2, 12),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -2057,6 +2062,46 @@ impl Settings {
             format!("{:.0}%", self.cfg.launcher.glass_blur_k * 100.0),
             "launcher",
             "glass_blur_k",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 72, page),
+            "Blur: dock (times the blur above)",
+            self.cfg.launcher.lg_blur_dock,
+            (0.0, 2.0),
+            format!("{:.0}%", self.cfg.launcher.lg_blur_dock * 100.0),
+            "launcher",
+            "lg_blur_dock",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 73, page),
+            "Blur: menu bar, Control Center and widgets (times the blur above)",
+            self.cfg.launcher.lg_blur_bar,
+            (0.0, 2.0),
+            format!("{:.0}%", self.cfg.launcher.lg_blur_bar * 100.0),
+            "launcher",
+            "lg_blur_bar",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 74, page),
+            "Blur: desktop widgets (times the blur above)",
+            self.cfg.launcher.lg_blur_desk,
+            (0.0, 2.0),
+            format!("{:.0}%", self.cfg.launcher.lg_blur_desk * 100.0),
+            "launcher",
+            "lg_blur_desk",
+        );
+        slider_row(
+            ui,
+            dock_row(body, 75, page),
+            "Blur: launcher and Siri (times the blur above)",
+            self.cfg.launcher.lg_blur_launcher,
+            (0.0, 2.0),
+            format!("{:.0}%", self.cfg.launcher.lg_blur_launcher * 100.0),
+            "launcher",
+            "lg_blur_launcher",
         );
         toggle_row(
             ui,

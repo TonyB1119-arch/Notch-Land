@@ -502,6 +502,73 @@ fn blur_k() -> f32 {
     f32::from_bits(BLUR_K.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// p562: four blur sliders: how much the live glass blurs in the dock, the menu bar (Control Center, its menus, the
+/// widgets panel), the desktop widgets and the launcher (with Siri), each times the blur of all glass (1 = as it is).
+static GROUP_BLUR: [std::sync::atomic::AtomicU32; 4] = [
+    std::sync::atomic::AtomicU32::new(0x3F80_0000),
+    std::sync::atomic::AtomicU32::new(0x3F80_0000),
+    std::sync::atomic::AtomicU32::new(0x3F80_0000),
+    std::sync::atomic::AtomicU32::new(0x3F80_0000),
+];
+
+/// Which of the four sliders each window of glass follows (looked up once per window, by its class).
+static GROUP_OF: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+
+/// Settings -> the four blur sliders (0 - 2 each). The glass is drawn again when one changed.
+pub fn set_group_blur(dock: f32, bar: f32, desk: f32, launcher: f32) {
+    let mut changed = false;
+    for (slot, v) in GROUP_BLUR.iter().zip([dock, bar, desk, launcher]) {
+        let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+        changed |= slot.swap(v.to_bits(), std::sync::atomic::Ordering::Relaxed) != v.to_bits();
+    }
+    if changed {
+        moved();
+    }
+}
+
+/// The four sliders in one number, so a change to any of them draws all the glass again.
+fn group_sig() -> u32 {
+    GROUP_BLUR
+        .iter()
+        .enumerate()
+        .fold(0, |s, (i, g)| s ^ g.load(std::sync::atomic::Ordering::Relaxed).rotate_left(i as u32 * 7 + 1))
+}
+
+/// How much the glass of `hwnd` blurs, times the blur of all glass: its slider (the dock, the menu bar, the desktop
+/// widgets or the launcher), never past three times the usual blur in all.
+fn group_blur(hwnd: isize) -> f32 {
+    let kind = {
+        let mut g = GROUP_OF.lock().unwrap_or_else(|p| p.into_inner());
+        match g.iter().find(|e| e.0 == hwnd) {
+            Some(e) => e.1,
+            None => {
+                let k = match win_kind(hwnd).as_str() {
+                    "DynamicNotch.Dock" => 0,
+                    "DynamicNotch.MenuBar" => 1,
+                    "DynamicNotch.Desk" => 2,
+                    "DynamicNotch.Launcher" | "DynamicNotch.SiriChat" => 3,
+                    _ => 9,
+                };
+                if g.len() >= 64 {
+                    g.clear();
+                }
+                g.push((hwnd, k));
+                k
+            }
+        }
+    };
+    let Some(slot) = GROUP_BLUR.get(kind as usize) else {
+        return 1.0;
+    };
+    let v = f32::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed));
+    let all = blur_k();
+    if all > 0.0 {
+        v.min(3.0 / all)
+    } else {
+        v
+    }
+}
+
 /// How much of the refraction shows for a piece that is `op` of the way in (materialize: it grows in as the glass appears).
 fn mat_factor(op: f32) -> f32 {
     if MATERIALIZE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1925,7 +1992,7 @@ fn draw_in(
                 to,
                 at: [x, y, x + m.size.0, y + m.size.1],
                 crop: m.crop.as_raw() as usize,
-                nums: [m.blur, t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
+                nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
                 hwnd: p.hwnd,
                 gen: p.gen,
             });
@@ -1945,7 +2012,7 @@ fn draw_in(
             && !(TAHOE.load(std::sync::atomic::Ordering::Relaxed) && crate::pacer::full_power());
         let one_on = ONE_PASS.load(std::sync::atomic::Ordering::Relaxed) && gpu.one.is_some();
         let set = [
-            blur_k().to_bits(),
+            blur_k().to_bits() ^ group_sig(),
             split().to_bits(),
             u32::from(lite),
             u32::from(one_on),

@@ -1009,6 +1009,12 @@ impl App {
             self.cfg.launcher.glass_light_follow,
             self.cfg.launcher.glass_materialize,
         );
+        crate::glasscap::set_group_blur(
+            self.cfg.launcher.lg_blur_dock,
+            self.cfg.launcher.lg_blur_bar,
+            self.cfg.launcher.lg_blur_desk,
+            self.cfg.launcher.lg_blur_launcher,
+        );
         crate::glasscap::set_snell(self.cfg.glass.snell_ior, self.cfg.glass.snell_thick, self.cfg.glass.snell_round);
         crate::pacer::set_full_power(self.cfg.appearance.full_power);
         crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
@@ -2512,6 +2518,12 @@ impl App {
                     self.cfg.launcher.glass_jelly,
                     self.cfg.launcher.glass_light_follow,
                     self.cfg.launcher.glass_materialize,
+                );
+                crate::glasscap::set_group_blur(
+                    self.cfg.launcher.lg_blur_dock,
+                    self.cfg.launcher.lg_blur_bar,
+                    self.cfg.launcher.lg_blur_desk,
+                    self.cfg.launcher.lg_blur_launcher,
                 );
                 crate::glasscap::set_snell(
                     self.cfg.glass.snell_ior,
