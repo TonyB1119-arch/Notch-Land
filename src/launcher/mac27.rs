@@ -4148,8 +4148,10 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
         return;
     }
     // (p554: Apple's ~0.34 at the lower edge over a mid background, a little lighter over a light one)
-    let a = (k * (0.52 + 0.16 * (1.0 - light_bg))).min(1.0);
-    let big = r.expand(72.0);
+    // p564: the launcher's shadow plainly there at the glass's edge (a little lighter over a light background), then
+    // falling off quickly and smoothly (its picture's fall is short, see `make_wide_shadow`)
+    let a = (k * (1.05 + 0.2 * (1.0 - light_bg))).min(1.0);
+    let big = r.expand(48.0);
     let Some(g) = p.path(|b| {
         b.rounded_rect(big, 0.0, true);
         b.smooth_rounded_rect_ccw(r, rad);
@@ -4163,8 +4165,14 @@ fn soft_shadow(p: &mut Painter, r: Rect, rad: f32, k: f32, light_bg: f32, hole: 
     };
     // p554: the shadow's own shape: inside the glass, its bottom just above the glass's, its sides well in and its top
     // half way down, so the long soft fall shows mostly below, a little at the sides and barely above (never squeezed)
-    let (side, top) = ((r.w * 0.3).min(19.0), (r.h * 0.5).min(34.0));
-    let s = Rect::new(r.x + side, r.y + top, (r.w - 2.0 * side).max(2.0), (r.h - top - 2.0).max(2.0));
+    // (p564: close to the glass's own edge, so the shadow starts right there: its sides in only as far as its corners
+    // need to stay inside the glass's, its top a third of the way down, so there is hardly any above)
+    let sy = 2.0;
+    let q = (rad.min(r.w * 0.5).min(r.h * 0.5) - 8.0).max(0.0);
+    let sx = if q > sy { q - (q * q - (q - sy) * (q - sy)).max(0.0).sqrt() } else { q };
+    let side = (sx + 2.0).max(3.0).min(r.w * 0.3);
+    let top = (r.h * 0.35).min(18.0);
+    let s = Rect::new(r.x + side, r.y + top, (r.w - 2.0 * side).max(2.0), (r.h - top - sy).max(2.0));
     p.push_geo_clip(&g, big);
     p.shadow_wide(s, a);
     p.pop_round_clip();

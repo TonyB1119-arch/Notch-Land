@@ -3648,12 +3648,14 @@ fn draw_glass(p: &mut Painter, g: &Glass, r: Rect, radius: f32) {
     }
     if g.glass {
         let (rw, rb) = g.rim;
+        // (p564: the launcher's rim a lot thinner, and the light inside it finer)
+        let rw = crate::gfx::rim_w(rw);
         if rw > 0.05 && rb > 0.005 {
             p.stroke_rounded(r.inset(rw * 0.5), (radius - rw * 0.5).max(0.0), rw, Color::white(rb));
         }
         // light catching the inside of the edge
-        let inner = rw + 1.5;
-        p.stroke_rounded(r.inset(inner), (radius - inner).max(0.0), 1.0, Color::white(0.09));
+        let inner = rw + 0.9;
+        p.stroke_rounded(r.inset(inner), (radius - inner).max(0.0), 0.5, Color::white(0.07));
     } else {
         let rim = if g.light { Color::white(0.6) } else { Color::white(0.12) };
         p.stroke_rounded(r.inset(0.5), radius - 0.5, 1.0, rim);

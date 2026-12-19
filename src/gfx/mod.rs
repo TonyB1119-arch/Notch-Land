@@ -1735,7 +1735,16 @@ thread_local! {
 
 /// The glow's rings, from the rim inward: how far in (px) and how bright where the rim is brightest. Faint: the four
 /// together lift the glass by about 6% right at the rim, fading to nothing 5 px in.
-const GLOW_RINGS: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.018), (4.8, 0.007)];
+const GLOW_RINGS: [(f32, f32); 4] = [(0.6, 0.05), (1.2, 0.03), (1.8, 0.016), (2.4, 0.006)];
+
+/// p564: rims a lot thinner: every outline of light (and the dock's and the launcher's rims) is drawn about half as wide
+/// as it is asked for, never under half a px (and never wider than asked).
+pub const RIM_THIN: f32 = 0.5;
+
+/// p564: how wide a rim asked to be `w` wide is drawn.
+pub fn rim_w(w: f32) -> f32 {
+    (w * RIM_THIN).max(0.5).min(w)
+}
 
 /// Where a glass rim (Apple's Liquid Glass edge) is lit, along its edge (0 facing the light, 1 the far side).
 const GLOW_LIGHT: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.3), (1.0, 0.75)];
@@ -1842,7 +1851,8 @@ impl<'a> Painter<'a> {
         let sm =
             if self.smooth && rad > 0.01 { ((budget / rad - 1.0).clamp(0.0, 1.0) * 8.0).round() / 8.0 } else { 0.0 };
         let reach_px = ((1.0 + sm) * rad_px).min((budget * sc).ceil());
-        let band_px = ((0.2 * rad + 1.5).clamp(3.0, 8.5).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0;
+        // (p564: a narrower glow inside the rim)
+        let band_px = ((0.1 * rad + 1.0).clamp(1.5, 4.0).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0;
         let q = |v: f32| (v * 4.0).round().max(0.0) as u32;
         let step = (dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0).round() as i32;
         let ang = step as f32 / 32.0 * std::f32::consts::TAU;
@@ -2810,7 +2820,7 @@ const SHADOW_SCALE: f32 = 2.0; // bitmap pixels per DIP
 /// it never darkens translucent glass drawn on top.
 /// p554: the wide shadow's corner radius and fall (DIPs; its picture is one pixel per DIP).
 const WIDE_R: f32 = 8.0;
-const WIDE_B: f32 = 48.0;
+const WIDE_B: f32 = 30.0;
 
 /// p554: the wide shadow's picture: a rounded rect, filled, with a long Gaussian fall outside it.
 fn make_wide_shadow(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
@@ -2818,14 +2828,22 @@ fn make_wide_shadow(dc: &ID2D1DeviceContext) -> Option<ID2D1Bitmap1> {
     let n = (2.0 * corner + 2.0) as usize;
     let c = n as f32 * 0.5;
     let half = c - WIDE_B;
-    let sigma = WIDE_B / 2.6;
+    // p564: strong right at the edge, then a quick, smooth fall (an exponential, rounded off where it starts and eased
+    // to nothing where it ends), not a long Gaussian haze
+    let tau = WIDE_B / 4.3;
     let mut px = vec![0u8; n * n * 4];
     for y in 0..n {
         for x in 0..n {
             let qx = ((x as f32 + 0.5 - c).abs() - (half - WIDE_R)).max(0.0);
             let qy = ((y as f32 + 0.5 - c).abs() - (half - WIDE_R)).max(0.0);
             let d = (qx * qx + qy * qy).sqrt() - WIDE_R;
-            let a = if d <= 0.0 { 1.0 } else { (-0.5 * (d / sigma).powi(2)).exp() };
+            let a = if d <= 0.0 {
+                1.0
+            } else {
+                let e = ((d * d + 4.0).sqrt() - 2.0) / tau;
+                let t = ((d - 0.55 * WIDE_B) / (0.45 * WIDE_B)).clamp(0.0, 1.0);
+                (-e).exp() * (1.0 - t * t * (3.0 - 2.0 * t))
+            };
             px[(y * n + x) * 4 + 3] = (a * 255.0).round() as u8; // premultiplied black
         }
     }
@@ -3352,6 +3370,10 @@ impl<'a> Painter<'a> {
         if self.alpha <= 0.001 || r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
             return;
         }
+        // p564: thinner: about half as wide, its outer edge where it was (callers set it in by half its width)
+        let nw = rim_w(width);
+        let d = (width - nw) * 0.5;
+        let (r, radius, width) = (r.expand(d), radius + d, nw);
         let Some(dc1) = &self.dc1 else { return };
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
         let key: RKey = (if self.smooth { 19 } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
@@ -3588,14 +3610,15 @@ pub(crate) fn bevel_pixels(
             // it covers across the edge (so on a curve it never breaks up into dots), lit all the way round and
             // brightest where the edge faces the light (the top left) and on the far side (the bottom right), as on
             // Apple's glass; no dark line
-            let w = line_w * 0.47;
-            let c0 = 0.55 * px1;
+            // (p564: finer, and closer to the very edge)
+            let w = line_w * 0.34;
+            let c0 = 0.40 * px1;
             let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
             let fs = f.max(0.0).powi(3);
             let bs = (-f).max(0.0).powi(3);
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
-            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * (0.015 + 0.05 * fs + 0.07 * bs);
+            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * (0.01 + 0.035 * fs + 0.05 * bs);
             // colour: a touch cool where it faces the light, a touch warm on the far side
             let wsum = fs + bs + 1e-4;
             let tw = (fs + bs).min(1.0);

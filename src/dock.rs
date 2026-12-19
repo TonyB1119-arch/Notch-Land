@@ -849,7 +849,8 @@ impl Dock {
                 p.glass_glow(bar, radius);
             }
             // the white rim: thickness and brightness come from the settings
-            let rw = self.cfg.rim_width;
+            // (p564: the dock's rim a lot thinner)
+            let rw = crate::gfx::rim_w(self.cfg.rim_width);
             if self.cfg.glass && !clear && rw > 0.05 && self.cfg.rim_bright > 0.005 {
                 if self.cfg.melt {
                     if let Some(g) = melt_ring(&p, bar, radius, ear, rw) {
