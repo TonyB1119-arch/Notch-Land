@@ -1191,39 +1191,12 @@ impl Win {
             _ => Rect::new(0.0, 0.0, w, h),
         };
         let body_r = 30.0 + (RADIUS - 30.0) * gt;
-        // the live blur behind the glass (the launcher's glass), seen where the black fades out
-        let own: u8 = if crate::glasscap::launcher_blur() > 0.0 { 4 } else { 0 };
-        // the round buttons are lenses of clear glass (a very light blur of their own, bent at the edge, and white light on
-        // the rim) once the window has grown
-        let mut lens: Vec<(Rect, f32)> = Vec::new();
-        // (p561: beside the side list the buttons are dark glass over the window, not lenses)
-        if gt >= 0.999 && !self.split {
-            let listing = self.list.is_some();
-            if !listing || !self.turns.is_empty() {
-                lens.push((Rect::centered(34.0, 30.0, 36.0, 36.0), 18.0));
-            }
-            lens.push((Rect::centered(w - 34.0, 30.0, 36.0, 36.0), 18.0));
-            if listing {
-                lens.push((Rect::centered(44.0, h - 42.0, 48.0, 48.0), 24.0));
-                lens.push((Rect::centered(w - 44.0, h - 42.0, 48.0, 48.0), 24.0));
-            }
-        }
-        let (lens_k, _) = s_lens_step(!lens.is_empty());
-        S_LENS.with(|l| {
-            let mut l = l.borrow_mut();
-            l.clear();
-            for (r, rad) in &lens {
-                l.push((r.cx(), r.cy(), *rad, lens_k));
-            }
-        });
-        let mut styles = vec![own];
-        let mut pieces = vec![(Rect::new(body.x * sc, body.y * sc, body.w * sc, body.h * sc), body_r * sc, 1.0)];
-        for (r, rad) in &lens {
-            pieces.push((Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), rad * sc, 1.0));
-            styles.push(6);
-        }
-        self.host.set_glass_styles(&styles);
-        self.host.set_glass(&pieces);
+        // p565: the Siri window is a real window: solid (dark grey, or white in light mode), with no glass or blur
+        // behind it; its round buttons bend the window's own picture (see `glass_btn`)
+        S_LENS.with(|l| l.borrow_mut().clear());
+        let _ = s_lens_step(false);
+        self.host.set_glass_styles(&[]);
+        self.host.set_glass(&[]);
         // the contents come in once the glass has mostly grown
         let ca = ((gt - 0.35) / 0.5).clamp(0.0, 1.0);
         let ca = ca * ca * (3.0 - 2.0 * ca);
@@ -1248,6 +1221,9 @@ impl Win {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
+            let light = apps_light();
+            // (p565: the window's dark grey: the fades and the cards on it are worked out from it)
+            const DB: f32 = crate::gfx::DARK_BASE;
             // dark mode: black glass, a touch lighter toward the bottom
             // (the round buttons that are lenses are cut out of the black, so their own glass shows through)
             let holes: Vec<(Rect, f32)> = S_LENS
@@ -1258,16 +1234,14 @@ impl Win {
                     b.smooth_rounded_rect_ccw(*hr, *hrad);
                 }
             }) {
-                p.fill_geometry_vgrad(
-                    &g,
-                    body.y,
-                    body.bottom(),
-                    &super::black_fade(0.985, 0.04, super::BLACK_END, super::SIRI_FLOOR),
-                );
+                // p565: solid, as Windows' apps are set (dark grey, or white), and a hairline edge
+                let solid = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(DB, DB, DB, 1.0) };
+                p.fill_geometry(&g, solid);
             }
-            // (p563: the rim's light and the glow inside it, softer)
-            super::lit_rim(&mut p, body, body_r, 0.4);
-            edge_glow(&mut p, body, body_r, (0.4 + 0.6 * gt) * 0.55);
+            let edge = if light { Color::black(0.16) } else { Color::white(0.14) };
+            p.stroke_rounded(body.inset(0.25), (body_r - 0.25).max(0.0), 0.5, edge);
+            // (in light mode everything drawn on it from here on has its greys turned round: black words on white)
+            crate::gfx::set_grey_flip(light);
             // p561: the side list's own shade, and a hairline between it and the chat
             if self.split {
                 p.push_clip(body);
@@ -1395,7 +1369,7 @@ impl Win {
                             Err(i) => {
                                 let c = &list[*i];
                                 let open = c.id == self.chat_id && !self.turns.is_empty();
-                                p.fill_rounded(r, 26.0, Color::rgba(0.12, 0.12, 0.13, 0.97));
+                                p.fill_rounded(r, 26.0, Color::rgba(0.17, 0.17, 0.17, 0.97));
                                 super::rim(&mut p, r, 26.0, 0.5);
                                 if open {
                                     p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
@@ -1434,7 +1408,7 @@ impl Win {
                             &g,
                             fade.y,
                             fade.bottom(),
-                            &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)), (0.7, Color::rgba(0.03, 0.03, 0.035, 0.92))],
+                            &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)), (0.7, Color::rgba(DB, DB, DB, 0.92))],
                         );
                     }
                     // the glass buttons soften what scrolls under them (Liquid Glass: a light blur, not sharp words)
@@ -1619,7 +1593,7 @@ impl Win {
                             &g,
                             top.y,
                             top.bottom(),
-                            &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.985)), (1.0, Color::rgba(0.0, 0.0, 0.0, 0.0))],
+                            &[(0.0, Color::rgba(DB, DB, DB, 0.985)), (1.0, Color::rgba(DB, DB, DB, 0.0))],
                         );
                     }
                     let low = Rect::new(body.x, h - foot - 36.0, body.w, 52.0);
@@ -1629,9 +1603,9 @@ impl Win {
                             low.y,
                             low.bottom(),
                             &[
-                                (0.0, Color::rgba(0.04, 0.04, 0.045, 0.0)),
-                                (0.69, Color::rgba(0.04, 0.04, 0.045, 0.6)),
-                                (1.0, Color::rgba(0.04, 0.04, 0.045, 0.0)),
+                                (0.0, Color::rgba(DB, DB, DB, 0.0)),
+                                (0.69, Color::rgba(DB, DB, DB, 0.6)),
+                                (1.0, Color::rgba(DB, DB, DB, 0.0)),
                             ],
                         );
                     }
@@ -1776,7 +1750,7 @@ impl Win {
                                 &[(0.0, Color::black(0.32 * peek_k)), (1.0, Color::black(0.0))],
                             );
                         }
-                        p.fill_rect(pr, Color::rgba(0.035, 0.035, 0.04, 0.97));
+                        p.fill_rect(pr, Color::rgba(DB + 0.03, DB + 0.03, DB + 0.03, 0.98));
                         p.line(pr.right(), 14.0, pr.right(), h - 14.0, 1.0, Color::white(0.09));
                         p.set_local(1.0, 0.0, 0.0, off, 0.0);
                         let mut ph = Hot::default();
@@ -1824,6 +1798,7 @@ impl Win {
                 p.pop_clip();
             }
         }
+        crate::gfx::set_grey_flip(false);
         if let Err(err) = self.host.end_draw() {
             crate::log!("siri window: end_draw failed: {err}");
         }
@@ -2008,7 +1983,10 @@ fn side_panel(
             &g,
             fade.y,
             fade.bottom(),
-            &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)), (1.0, Color::rgba(0.02, 0.02, 0.025, 0.85))],
+            &[
+                (0.0, Color::rgba(0.0, 0.0, 0.0, 0.0)),
+                (1.0, Color::rgba(crate::gfx::DARK_BASE, crate::gfx::DARK_BASE, crate::gfx::DARK_BASE, 0.85)),
+            ],
         );
     }
     (max, scroll)
@@ -2063,6 +2041,7 @@ fn preview(a: &str) -> String {
 
 /// The soft light along the inside of the Siri window's glass (iOS 27): blue, a little violet toward the bottom,
 /// strongest along the lower edge and corners, thin up the sides and fading inward (`k` is how much shows).
+#[allow(dead_code)]
 fn edge_glow(p: &mut Painter, r: Rect, rad: f32, k: f32) {
     if k <= 0.01 || r.w < 40.0 || r.h < 40.0 {
         return;
@@ -2109,6 +2088,7 @@ fn s_lens_step(settled: bool) -> (f32, bool) {
 }
 
 /// The window's lens at (cx, cy), if that button is one this frame: how far in.
+#[allow(dead_code)]
 fn s_lens(cx: f32, cy: f32) -> Option<f32> {
     S_LENS.with(|l| l.borrow().iter().find(|e| (e.0 - cx).abs() < 2.0 && (e.1 - cy).abs() < 2.0).map(|e| e.3))
 }
@@ -2138,19 +2118,59 @@ fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
 fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     let rad = r.w.min(r.h) * 0.5;
     let (cx, cy) = (r.cx(), r.cy());
-    // (over a lens the window's black is cut away; it is put back while the lens comes in)
-    let k = s_lens(cx, cy).unwrap_or(0.0);
-    // Apple's Siri window buttons: dark smoky glass (what is under it shows only faintly), a soft shadow under it, a
-    // touch of light across its top half, and the glass rim; lighter while its mode is on
-    p.fill_circle(cx, cy + 1.5, rad + 1.0, Color::black(0.22));
-    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.95 * (1.0 - k) + 0.45 * k));
-    p.fill_circle(cx, cy, rad, Color::rgba(0.20, 0.20, 0.22, if lit { 0.95 } else { 0.62 }));
-    if lit {
-        p.fill_circle(cx, cy, rad, Color::white(0.10));
+    // p565: clear glass that bends what is under it (the window's own picture), as Apple's buttons do: a soft shadow,
+    // the bend, a faint tint (lighter while its mode is on), lit like a dome, and the rim. Drawn in its own colours
+    // (greys are not turned round for it); its icon, drawn after it, is.
+    let light = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
+    p.fill_circle(cx, cy + 1.2, rad + 0.8, Color::black(if light { 0.12 } else { 0.30 }));
+    if !p.lens_under(cx, cy, rad, 1.0) {
+        let plain = if light { Color::rgba(0.96, 0.96, 0.97, 1.0) } else { Color::rgba(0.20, 0.20, 0.21, 1.0) };
+        p.fill_circle(cx, cy, rad, plain);
     }
-    // (p563: lit like a dome, so it looks 3D; the rim softer)
-    super::dome(p, cx, cy, rad, 1.0);
-    super::rim(p, r, rad, 0.9);
+    let tint = match (light, lit) {
+        (true, false) => Color::white(0.35),
+        (true, true) => Color::black(0.08),
+        (false, false) => Color::white(0.06),
+        (false, true) => Color::white(0.16),
+    };
+    p.fill_circle(cx, cy, rad, tint);
+    super::dome(p, cx, cy, rad, if light { 0.55 } else { 0.85 });
+    if light {
+        p.stroke_circle(cx, cy, rad - 0.25, 0.5, Color::black(0.14));
+    } else {
+        super::rim(p, r, rad, 0.9);
+    }
+    crate::gfx::set_grey_flip(light);
+}
+
+/// p565: Windows' apps are set to light mode (read again at most once a second).
+fn apps_light() -> bool {
+    thread_local! {
+        static LIGHT: std::cell::Cell<(bool, Option<Instant>)> = const { std::cell::Cell::new((false, None)) };
+    }
+    LIGHT.with(|c| {
+        let (v, at) = c.get();
+        if at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+            return v;
+        }
+        let (mut d, mut sz) = (1u32, 4u32);
+        let ok = unsafe {
+            windows::Win32::System::Registry::RegGetValueW(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                windows::core::w!("AppsUseLightTheme"),
+                windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+                None,
+                Some(&mut d as *mut u32 as *mut _),
+                Some(&mut sz),
+            )
+            .is_ok()
+        };
+        let v = ok && d == 1;
+        c.set((v, Some(Instant::now())));
+        v
+    })
 }
 
 /// `r` grown (or shrunk) by `k` about its middle.

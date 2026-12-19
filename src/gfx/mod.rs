@@ -309,6 +309,10 @@ pub struct Res {
     /// The spare picture and the blur for `Painter::frost_under` (the blur belongs to the drawing it was made on).
     frost: Option<(u32, u32, ID2D1Bitmap1)>,
     frost_fx: Option<(ID2D1DeviceContext, ID2D1Effect)>,
+    /// p565: the bend of `Painter::lens_under` (it belongs to the drawing it was made on), and its maps, kept by their
+    /// size, where the lens's middle is in them and its radius (all in quarter px).
+    lens_fx: Option<(ID2D1DeviceContext, ID2D1Effect)>,
+    lens_maps: Vec<((u32, u32, u32, u32, u32), ID2D1Bitmap1)>,
     frame: u64,
     /// The fade masks and the full-strip rectangle used by `bake_band`, made once per strip height.
     band_mask: Option<(u32, Vec<ID2D1LinearGradientBrush>)>,
@@ -412,6 +416,8 @@ impl Res {
                 bevels: std::cell::RefCell::new(HashMap::new()),
                 frost: None,
                 frost_fx: None,
+                lens_fx: None,
+                lens_maps: Vec::new(),
                 frame: 0,
                 band_mask: None,
                 band_geo: None,
@@ -441,6 +447,8 @@ impl Res {
         self.bevels.borrow_mut().clear();
         self.frost = None;
         self.frost_fx = None;
+        self.lens_fx = None;
+        self.lens_maps.clear();
         if let Ok(mut pool) = self.rim_pool.lock() {
             pool.clear();
         }
@@ -580,7 +588,46 @@ impl Gfx {
 }
 
 pub fn d2c(c: Color) -> D2D1_COLOR_F {
+    let c = if grey_flip() { flip_grey(c) } else { c };
     D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+thread_local! {
+    /// p565: greys turned round while a window in light mode draws (see `set_grey_flip`).
+    static GREY_FLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p565: while on, every grey drawn on this thread is turned round (white words turn black, a dark fill light), so a
+/// window drawn for dark mode shows in light mode; colours, pictures and soft shadows stay as they are.
+pub fn set_grey_flip(on: bool) {
+    GREY_FLIP.with(|c| c.set(on));
+}
+
+/// p565: whether greys are turned round now.
+pub fn grey_flip() -> bool {
+    GREY_FLIP.with(|c| c.get())
+}
+
+/// p565: the dark grey of a window drawn for dark mode (`DARK_BASE` in each channel), which turns into pure white.
+pub const DARK_BASE: f32 = 0.118;
+
+/// A grey turned round (white for the dark window grey, black for white); a colour, or a soft dark shadow, as it is.
+fn flip_grey(c: Color) -> Color {
+    let (hi, lo) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+    // (a fully clear grey is the end of a fade, turned round with the rest of it)
+    if hi - lo > 0.08 || (hi < 0.15 && c.a >= 0.001 && c.a < 0.45) {
+        return c;
+    }
+    let f = |v: f32| ((1.0 - v) / (1.0 - DARK_BASE)).clamp(0.0, 1.0);
+    Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
+}
+
+/// p565: a clip in force (the drawing's transform when it was made), so a lens can lift them all for a moment and put
+/// them back (see `Painter::lens_under`).
+#[derive(Clone)]
+enum ClipRec {
+    Rect(D2D_RECT_F, Matrix3x2),
+    Layer(ID2D1Geometry, D2D_RECT_F, Matrix3x2),
 }
 
 fn rf(r: Rect) -> D2D_RECT_F {
@@ -629,6 +676,8 @@ pub struct Painter<'a> {
     /// Rounded shapes get smooth corners (Apple's continuous corners: the curve starts earlier along the edge and
     /// eases into the corner, instead of a round arc that starts all at once). Off unless a window turns it on.
     pub smooth: bool,
+    /// p565: the clips in force, oldest first.
+    clips: std::cell::RefCell<Vec<ClipRec>>,
 }
 
 thread_local! {
@@ -655,7 +704,18 @@ impl<'a> Painter<'a> {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let dc1 = dc.cast::<ID2D1DeviceContext1>().ok();
-        Self { dc, gfx, res, alpha: 1.0, scale, base, local: Matrix3x2::identity(), dc1, smooth: false }
+        Self {
+            dc,
+            gfx,
+            res,
+            alpha: 1.0,
+            scale,
+            base,
+            local: Matrix3x2::identity(),
+            dc1,
+            smooth: false,
+            clips: std::cell::RefCell::new(Vec::new()),
+        }
     }
 
     #[allow(dead_code)]
@@ -729,10 +789,19 @@ impl<'a> Painter<'a> {
 
     pub fn push_clip(&self, r: Rect) {
         unsafe { self.dc.PushAxisAlignedClip(&rf(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
+        self.clips.borrow_mut().push(ClipRec::Rect(rf(r), self.now_transform()));
     }
 
     pub fn pop_clip(&self) {
         unsafe { self.dc.PopAxisAlignedClip() }
+        self.clips.borrow_mut().pop();
+    }
+
+    /// p565: the drawing's transform now.
+    fn now_transform(&self) -> Matrix3x2 {
+        let mut t = Matrix3x2::identity();
+        unsafe { self.dc.GetTransform(&mut t) };
+        t
     }
 
     /// Like `push_clip`, but with round corners (Apple's smooth ones): what is drawn until `pop_round_clip` stays
@@ -741,24 +810,15 @@ impl<'a> Painter<'a> {
         let Some(g) = self.path(|b| b.smooth_rounded_rect(r, radius)) else {
             return false;
         };
-        let params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rf(r),
-            geometricMask: ManuallyDrop::new(Some(g)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-        };
-        unsafe { self.dc.PushLayer(&params, None::<&ID2D1Layer>) };
-        let _ = ManuallyDrop::into_inner(params.geometricMask);
+        self.push_layer(&g, rf(r));
+        self.clips.borrow_mut().push(ClipRec::Layer(g, rf(r), self.now_transform()));
         true
     }
 
-    /// p553: draw only inside a geometry (any shape, holes too) until `pop_round_clip`.
-    pub fn push_geo_clip(&self, g: &ID2D1Geometry, bounds: Rect) {
+    /// p565: a layer drawn only inside `g` (made in the drawing's transform now).
+    fn push_layer(&self, g: &ID2D1Geometry, bounds: D2D_RECT_F) {
         let params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rf(bounds),
+            contentBounds: bounds,
             geometricMask: ManuallyDrop::new(Some(g.clone())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
@@ -770,8 +830,15 @@ impl<'a> Painter<'a> {
         let _ = ManuallyDrop::into_inner(params.geometricMask);
     }
 
+    /// p553: draw only inside a geometry (any shape, holes too) until `pop_round_clip`.
+    pub fn push_geo_clip(&self, g: &ID2D1Geometry, bounds: Rect) {
+        self.push_layer(g, rf(bounds));
+        self.clips.borrow_mut().push(ClipRec::Layer(g.clone(), rf(bounds), self.now_transform()));
+    }
+
     pub fn pop_round_clip(&self) {
         unsafe { self.dc.PopLayer() }
+        self.clips.borrow_mut().pop();
     }
 
     pub fn fill_rect(&self, r: Rect, c: Color) {
@@ -1940,6 +2007,136 @@ impl<'a> Painter<'a> {
         piece([xr, yt, x1, yb], [n - rw, c, n, c + 1.0]);
     }
 
+    /// p565: a round lens of clear glass over what is already drawn in the window, centred at (`cx`, `cy`), `rad` its
+    /// radius: what lies under it is bent as a dome of glass bends it (a little larger in the middle, drawn in toward
+    /// the middle and turned round at the rim), from the window's own picture, so it bends whatever scrolls under it.
+    /// `k` is how strong (0 - 1). The clips in force are lifted for that moment and put back as they were. False if
+    /// the window's picture could not be read (nothing is changed then).
+    pub fn lens_under(&mut self, cx: f32, cy: f32, rad: f32, k: f32) -> bool {
+        if k <= 0.01 || rad < 3.0 || self.alpha <= 0.01 {
+            return false;
+        }
+        let held: Vec<ClipRec> = std::mem::take(&mut *self.clips.borrow_mut());
+        unsafe {
+            for c in held.iter().rev() {
+                match c {
+                    ClipRec::Rect(..) => self.dc.PopAxisAlignedClip(),
+                    ClipRec::Layer(..) => self.dc.PopLayer(),
+                }
+            }
+        }
+        let ok = self.lens_draw(cx, cy, rad, k);
+        let now = self.local * self.base;
+        unsafe {
+            for c in &held {
+                match c {
+                    ClipRec::Rect(r, t) => {
+                        self.dc.SetTransform(t);
+                        self.dc.PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                    ClipRec::Layer(g, b, t) => {
+                        self.dc.SetTransform(t);
+                        self.push_layer(g, *b);
+                    }
+                }
+            }
+            self.dc.SetTransform(&now);
+        }
+        *self.clips.borrow_mut() = held;
+        ok
+    }
+
+    /// The lens itself (no clip in force).
+    fn lens_draw(&mut self, cx: f32, cy: f32, rad: f32, k: f32) -> bool {
+        let m = self.local * self.base;
+        let sc = m.M11.abs().max(0.1);
+        unsafe {
+            let Ok(target) = self.dc.GetTarget() else { return false };
+            let Ok(tb) = target.cast::<ID2D1Bitmap1>() else { return false };
+            let size = tb.GetPixelSize();
+            let (dcx, dcy, dr) = (cx * m.M11 + m.M31, cy * m.M22 + m.M32, rad * sc);
+            let x0 = (dcx - dr - 2.0).floor().max(0.0) as u32;
+            let y0 = (dcy - dr - 2.0).floor().max(0.0) as u32;
+            let x1 = ((dcx + dr + 2.0).ceil().max(0.0) as u32).min(size.width);
+            let y1 = ((dcy + dr + 2.0).ceil().max(0.0) as u32).min(size.height);
+            if x1 <= x0 + 4 || y1 <= y0 + 4 {
+                return false;
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            // (the spare picture is shared with `frost_under`: each puts what was drawn before it on the window first)
+            if !self.res.frost.as_ref().is_some_and(|f| f.0 >= w && f.1 >= h) {
+                let (cw, ch) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+                let Ok(b) = self.dc.CreateBitmap(D2D_SIZE_U { width: cw, height: ch }, None, 0, &lens_props()) else {
+                    return false;
+                };
+                self.res.frost = Some((cw, ch, b));
+            }
+            let Some((_, _, spare)) = self.res.frost.clone() else { return false };
+            if !self.res.lens_fx.as_ref().is_some_and(|(d, _)| *d == self.dc) {
+                let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1DisplacementMap) else { return false };
+                // (sideways from the red, up and down from the green)
+                let _ = fx.SetValue(1, D2D1_PROPERTY_TYPE_ENUM, &0u32.to_le_bytes());
+                let _ = fx.SetValue(2, D2D1_PROPERTY_TYPE_ENUM, &1u32.to_le_bytes());
+                self.res.lens_fx = Some((self.dc.clone(), fx));
+                self.res.lens_maps.clear();
+            }
+            let Some((_, fx)) = self.res.lens_fx.clone() else { return false };
+            let q = |v: f32| (v * 4.0).round().max(0.0) as u32;
+            let (ox, oy) = (dcx - x0 as f32, dcy - y0 as f32);
+            let key = (w, h, q(ox), q(oy), q(dr));
+            let map = match self.res.lens_maps.iter().find(|e| e.0 == key) {
+                Some(e) => e.1.clone(),
+                None => {
+                    let px = lens_map(w, h, key.2 as f32 / 4.0, key.3 as f32 / 4.0, key.4 as f32 / 4.0);
+                    let Ok(b) = self.dc.CreateBitmap(
+                        D2D_SIZE_U { width: w, height: h },
+                        Some(px.as_ptr() as *const _),
+                        w * 4,
+                        &lens_props(),
+                    ) else {
+                        return false;
+                    };
+                    if self.res.lens_maps.len() >= 12 {
+                        self.res.lens_maps.clear();
+                    }
+                    self.res.lens_maps.push((key, b.clone()));
+                    b
+                }
+            };
+            // what has been drawn so far, from the window into the spare picture
+            if self.dc.Flush(None, None).is_err() {
+                return false;
+            }
+            let src = D2D_RECT_U { left: x0, top: y0, right: x1, bottom: y1 };
+            if spare.CopyFromBitmap(Some(&D2D_POINT_2U { x: 0, y: 0 }), &tb, Some(&src)).is_err() {
+                return false;
+            }
+            let _ = fx.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &(2.0 * LENS_MOST * dr * k.min(1.0)).to_le_bytes());
+            fx.SetInput(0, &spare, true);
+            fx.SetInput(1, &map, true);
+            let Ok(out) = fx.GetOutput() else { return false };
+            let ibp = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 },
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let bp = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: Matrix3x2::translation(x0 as f32, y0 as f32) };
+            let Ok(brush) = self.dc.CreateImageBrush(&out, &ibp, Some(&bp)) else { return false };
+            let Some(g) = self.path(|pb| pb.rounded_rect(Rect::new(dcx - dr, dcy - dr, 2.0 * dr, 2.0 * dr), dr, true))
+            else {
+                return false;
+            };
+            // the bent picture takes the place of what was there (inside the lens only)
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.dc.FillGeometry(&g, &brush, None);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.dc.SetTransform(&m);
+        }
+        true
+    }
+
     /// Blurs what has been drawn so far inside the rounded shape `r` (logical units) by `sigma` (logical px), in
     /// place: a glass button over the window's own content (a list scrolling under it) shows it softened, as Apple's
     /// Liquid Glass does, instead of sharp. Only where no clip layer is open (an axis-aligned clip is fine). False
@@ -2818,6 +3015,51 @@ const SHADOW_SCALE: f32 = 2.0; // bitmap pixels per DIP
 
 /// Black gaussian falloff *outside* a rounded rect; transparent inside, so
 /// it never darkens translucent glass drawn on top.
+/// p565: the lens (see `Painter::lens_under`): how much larger it shows things in its middle, how hard it draws them
+/// in toward the middle at its rim, and the most it moves anything (shares of its radius).
+const LENS_MAG: f32 = 1.15;
+const LENS_BEND: f32 = 0.32;
+const LENS_MOST: f32 = 0.5;
+
+/// p565: a picture's settings for the lens (plain colour, premultiplied).
+fn lens_props() -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    }
+}
+
+/// p565: the lens's map, `w` x `h` px with its middle at (`ox`, `oy`) and radius `dr`: for each pixel, where it looks
+/// (red sideways, green up and down; half way is "here"). Inside the lens a point a share `u` of the radius out shows
+/// what lies `u / LENS_MAG - LENS_BEND * u^4` out (larger in the middle; drawn in, and turned round, at the rim).
+fn lens_map(w: u32, h: u32, ox: f32, oy: f32, dr: f32) -> Vec<u8> {
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let most = (LENS_MOST * dr).max(0.5);
+    let to8 = |v: f32| ((0.5 + v / (2.0 * most)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    for y in 0..h {
+        for x in 0..w {
+            let (vx, vy) = (x as f32 + 0.5 - ox, y as f32 + 0.5 - oy);
+            let u = (vx * vx + vy * vy).sqrt() / dr.max(0.5);
+            let (mx, my) = if u < 1.0 {
+                let uu = u.max(1e-4);
+                let f = (uu / LENS_MAG - LENS_BEND * uu.powi(4)) / uu - 1.0;
+                (f * vx, f * vy)
+            } else {
+                (0.0, 0.0)
+            };
+            let i = ((y * w + x) * 4) as usize;
+            px[i] = 128;
+            px[i + 1] = to8(my);
+            px[i + 2] = to8(mx);
+            px[i + 3] = 255;
+        }
+    }
+    px
+}
+
 /// p554: the wide shadow's corner radius and fall (DIPs; its picture is one pixel per DIP).
 const WIDE_R: f32 = 8.0;
 const WIDE_B: f32 = 30.0;

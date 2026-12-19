@@ -3788,6 +3788,7 @@ fn edge_glint(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 
 /// Where the black ends: the share of the height at which it has faded out to clear glass (the launcher, its results,
 /// Siri's card and Siri's window).
+#[allow(dead_code)]
 const BLACK_END: f32 = 0.56;
 /// How much dark tint Siri's card and window keep under the clear part, so their words stay easy to read over a bright
 /// background (0 for fully clear glass).
@@ -5008,8 +5009,10 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
     // (p563: a soft shadow under it, and lit like a dome)
     p.fill_circle(cx, cy + 1.5, rad + 1.0, Color::black(0.20));
-    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.55));
-    p.fill_circle(cx, cy, rad, Color::rgba(0.17, 0.17, 0.18, 0.80));
+    // p565: clear glass that bends the card under it (what scrolls under it bends at its rim), a little darker
+    let bent = p.lens_under(cx, cy, rad, 1.0);
+    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, if bent { 0.22 } else { 0.55 }));
+    p.fill_circle(cx, cy, rad, Color::rgba(0.17, 0.17, 0.18, if bent { 0.30 } else { 0.80 }));
     dome(p, cx, cy, rad, 1.0);
     p.glass_rim(r, rad, 0.5, GLASS_LIGHT);
 }
