@@ -3556,6 +3556,8 @@ pub(super) struct Spot {
     tshow: f32,
     /// How far the results panel's fade-in-and-bounce has got (0 - 1).
     pk: f32,
+    /// p566: whether the results panel is on its closing curve (see `panel_curve`).
+    pclose: bool,
     /// The rows the results panel showed last, kept so that it can leave looking as it was (and whether they
     /// were in sections), and whether they are the ones being drawn right now.
     ghost: Vec<Hit>,
@@ -3661,6 +3663,7 @@ impl Spot {
             tval: 10.0,
             tshow: 10.0,
             pk: 1.0,
+            pclose: false,
             ghost: Vec::new(),
             ghost_sec: false,
             ghosting: false,
@@ -4012,6 +4015,33 @@ fn hash_of<T: std::hash::Hash>(t: &T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     t.hash(&mut h);
     h.finish()
+}
+
+/// p566: the results panel's size (a share of its own, about the middle of its top) and how much of it shows, `pk`
+/// along its way (0 - 1), as Apple's measure (macOS 27's Search or Ask, frame by frame): opening grows out of the bar from
+/// 45 % with a quick ease out (62, 83, 98, 100 % on the video's frames); closing shrinks, speeding up, to about a quarter
+/// as it fades (97, 80, 56, 36 %, then gone).
+fn panel_curve(pk: f32, closing: bool) -> (f32, f32) {
+    let pk = pk.clamp(0.0, 1.0);
+    if closing {
+        let u = 1.0 - pk;
+        (1.0 - 0.75 * u.powf(1.5), 1.0 - u.powf(2.5))
+    } else {
+        let q = 1.0 - pk;
+        (0.45 + 0.55 * (1.0 - q * q * q), 1.0 - q.powi(5))
+    }
+}
+
+/// p566: where the other curve is at the same size (the panel turned round mid-way).
+fn panel_turn(pk: f32, was_closing: bool) -> f32 {
+    let (s, _) = panel_curve(pk, was_closing);
+    if was_closing {
+        let q = (1.0 - ((s - 0.45) / 0.55).clamp(0.0, 1.0)).cbrt();
+        (1.0 - q).clamp(0.0, 1.0)
+    } else {
+        let u = ((1.0 - s) / 0.75).clamp(0.0, 1.0).powf(1.0 / 1.5);
+        (1.0 - u).clamp(0.0, 1.0)
+    }
 }
 
 /// A spring with a soft, slow overshoot (about six percent).
@@ -5006,51 +5036,61 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
 /// p561: Siri's card: a round button of dark glass over the card itself (it blurs the card, not the screen, so on
 /// the card's black top it is black too), with a faint light at its top and the hairline rim.
 fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
-    let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
-    // (p563: a soft shadow under it, and lit like a dome)
-    p.fill_circle(cx, cy + 1.5, rad + 1.0, Color::black(0.20));
-    // p565: clear glass that bends the card under it (what scrolls under it bends at its rim), a little darker
-    let bent = p.lens_under(cx, cy, rad, 1.0);
-    p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, if bent { 0.22 } else { 0.55 }));
-    p.fill_circle(cx, cy, rad, Color::rgba(0.17, 0.17, 0.18, if bent { 0.30 } else { 0.80 }));
+    // p566: as Apple's measure (the Siri panel's close and expand buttons): flat glass about a tenth white over the card
+    // (the card under it bent by the lens), a fine line of light round its edge and a faint shadow below
+    if !p.lens_under(cx, cy, rad, 1.0) {
+        p.fill_circle(cx, cy, rad, Color::rgba(0.03, 0.03, 0.035, 0.85));
+    }
+    p.fill_circle(cx, cy, rad, Color::white(0.10));
     dome(p, cx, cy, rad, 1.0);
-    p.glass_rim(r, rad, 0.5, GLASS_LIGHT);
+    glass_shadow(p, cx, cy, rad, 0.16);
 }
 
-/// p563: lit like a dome of glass, so a round button looks 3D: light over its top, a soft band of gloss inside the
-/// rim, shade toward the bottom and light gathered in its lower lip (as a thick lens has it). `k` is how much shows.
+/// p566: the rim of a round glass button, as Apple's measure (macOS 27, the Siri panel's buttons): the button itself is
+/// flat (no shading inside); a fine line of light runs round its edge, brightest at the top and the bottom (about 22 of
+/// 255 over the button) and faint at the sides. `k` is how much shows.
 pub(super) fn dome(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32) {
+    glass_ring(p, cx, cy, rad, k, false);
+}
+
+/// p566: that rim, for a dark window (light) or a light one (a fine darker line, darker toward the bottom).
+pub(super) fn glass_ring(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32, light: bool) {
     if rad < 3.0 || k <= 0.01 {
         return;
     }
-    let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
     let base = p.alpha;
     p.alpha = base * k.min(1.0);
-    if let Some(g) = p.path(|b| rr(b, r, rad)) {
-        p.fill_geometry_vgrad(
-            &g,
-            r.y,
-            r.bottom(),
+    if let Some(g) = p.path(|b| {
+        b.circle(cx, cy, rad, true);
+        b.circle(cx, cy, (rad - 1.0).max(0.5), false);
+    }) {
+        let stops: &[(f32, Color)] = if light {
+            &[(0.0, Color::black(0.05)), (0.5, Color::black(0.065)), (1.0, Color::black(0.10))]
+        } else {
             &[
-                (0.0, Color::white(0.15)),
-                (0.45, Color::white(0.02)),
-                (0.68, Color::black(0.0)),
-                (1.0, Color::black(0.22)),
-            ],
-        );
+                (0.0, Color::white(0.17)),
+                (0.22, Color::white(0.07)),
+                (0.5, Color::white(0.025)),
+                (0.78, Color::white(0.07)),
+                (1.0, Color::white(0.13)),
+            ]
+        };
+        p.fill_geometry_vgrad(&g, cy - rad, cy + rad, stops);
     }
-    let rc = p.push_round_clip(r, rad);
-    let gloss = Rect::new(cx - rad * 0.62, cy - rad * 0.88, rad * 1.24, rad * 0.62);
-    if let Some(g) = p.path(|b| rr(b, gloss, gloss.h * 0.5)) {
-        p.fill_geometry_vgrad(&g, gloss.y, gloss.bottom(), &[(0.0, Color::white(0.20)), (1.0, Color::white(0.0))]);
-    }
-    if rc {
-        p.pop_round_clip();
-    }
-    p.push_clip(Rect::new(r.x, cy + rad * 0.30, r.w, rad));
-    p.stroke_circle(cx, cy, rad - 1.6, 1.6, Color::white(0.10));
-    p.pop_clip();
     p.alpha = base;
+}
+
+/// p566: a faint shadow under a round button, outside it only (a thin crescent below it), `a` how dark.
+pub(super) fn glass_shadow(p: &mut Painter, cx: f32, cy: f32, rad: f32, a: f32) {
+    if rad < 3.0 || a <= 0.001 {
+        return;
+    }
+    if let Some(g) = p.path(|b| {
+        b.circle(cx, cy + 1.0, rad + 1.05, true);
+        b.circle(cx, cy, rad, false);
+    }) {
+        p.fill_geometry(&g, Color::black(a));
+    }
 }
 
 /// One piece of glass: Windows' live blur (or the blurred copy of the screen) under a dark tint.
@@ -5086,7 +5126,16 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
     }
     p.fill_rounded(r, r.w * 0.26, Color::white(0.11));
     let ink = Color::white(0.88);
+    // p566: the Actions list's app actions have their own pictures (New Event: today's date, as Apple's Calendar icon)
+    if h.path == "act:event" {
+        let day = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wDay;
+        p.text(&day.to_string(), r, &TextStyle::new(r.w * 0.46, ink).semibold().center());
+        return;
+    }
     let icon = match h.kind {
+        Kind::System if h.path == "act:timer" => Icon::Timer,
+        Kind::System if h.path == "act:note" => Icon::Edit,
+        Kind::System if h.path == "act:mail" => Icon::Send,
         Kind::Folder => Icon::Folder,
         Kind::File => Icon::File,
         Kind::Url | Kind::Web => Icon::Globe,
@@ -5575,7 +5624,7 @@ impl Launcher {
             // contents come up while it grows)
             let morph = s.phase == Phase::Siri && s.a_work > 0.02;
             let (sk, sd) = if morph {
-                (140.0, 16.0)
+                (225.0, 24.0)
             } else if slow {
                 (95.0, 13.5)
             } else {
@@ -5593,17 +5642,25 @@ impl Launcher {
             );
             // the results panel does not grow: from nothing it is there at once (faint) and fades in with a bounce
             let closing = target <= 6.0 && s.sh > 6.0;
+            // p566: Apple's curves, measured on the video's frames (see `panel_curve`); turned round mid-way, the other
+            // curve takes over from the same size (no jump)
+            if closing != s.pclose && !(s.sh < 6.0 && target > 6.0) {
+                s.pk = panel_turn(s.pk, s.pclose);
+                s.pclose = closing;
+            }
             if closing {
-                // closing is the opening backwards: it keeps its size and fades away, then it is gone
-                s.pk = (s.pk - dt / 0.26).max(0.0);
+                // closing: it shrinks toward the bar, speeding up, as it fades (about 0.13 s)
+                s.pk = (s.pk - dt / 0.13).max(0.0);
             } else {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
                     s.sv = 0.0;
                     s.pk = 0.0;
+                    s.pclose = false;
                     s.ghost.clear();
                 }
-                s.pk = (s.pk + dt / 0.20).min(1.0);
+                // opening: it grows out of the bar from 45 % with a quick ease out (about 0.15 s)
+                s.pk = (s.pk + dt / 0.15).min(1.0);
             }
             let keep = s.sh;
             // the results panel is a spring: it overshoots a little when it opens and settles
@@ -5639,7 +5696,9 @@ impl Launcher {
             // the pill widens smoothly when its words change)
             let apple = s.phase == Phase::Working;
             let (hk, hd) = if apple { (900.0, 60.0) } else { (sk, sd) };
-            spring_k(&mut s.top, &mut s.vt, t, dt, hk, hd);
+            // p566: Siri's pill waits about 40 ms (while its words go) before it grows into the card, as Apple's does
+            let sdt = if morph && s.a_work > 0.57 { 0.0 } else { dt };
+            spring_k(&mut s.top, &mut s.vt, t, sdt, hk, hd);
             // (on its way to the orb the bar gets thin first and narrows after, as in the video)
             let to_orb = s.voice.is_some() && s.phase == Phase::Find;
             let (wk, wd) = if to_orb {
@@ -5653,8 +5712,8 @@ impl Launcher {
             } else {
                 (sk, sd)
             };
-            spring_k(&mut s.w, &mut s.vw, w, dt, wk, wd);
-            spring_k(&mut s.h, &mut s.vh, h, dt, hk, hd);
+            spring_k(&mut s.w, &mut s.vw, w, sdt, wk, wd);
+            spring_k(&mut s.h, &mut s.vh, h, sdt, hk, hd);
             s.a_find = logic::follow(s.a_find, af, dt, if apple { 30.0 } else { fr }, 0.004);
             s.a_work = logic::follow(
                 s.a_work,
@@ -5973,6 +6032,35 @@ impl Launcher {
         self.kick();
     }
 
+    /// p566: one of the Actions list's app actions, as macOS 27's (Start Timer, Create Note, Send Email, New Event).
+    /// True when it was done.
+    pub(super) fn sp_app_action(&mut self, what: &str) -> bool {
+        if what == "timer" && !mini() {
+            // the pill turns into the timer, as "timer" and Enter do
+            self.sp.cat = None;
+            self.query = "timer".to_string();
+            if self.sp_tool_enter() {
+                self.kick();
+                return true;
+            }
+        }
+        let find = |names: &[&str]| -> Option<String> {
+            names
+                .iter()
+                .find_map(|n| self.apps.iter().find(|e| e.name().eq_ignore_ascii_case(n)).map(|e| e.path.to_string()))
+        };
+        let target = match what {
+            "timer" => find(&["Clock"]).unwrap_or_else(|| "ms-clock:".to_string()),
+            "note" => find(&["Sticky Notes", "Notepad"]).unwrap_or_else(|| "notepad.exe".to_string()),
+            "mail" => "mailto:".to_string(),
+            "event" => find(&["Calendar", "Outlook (new)", "Outlook"]).unwrap_or_else(|| "outlookcal:".to_string()),
+            _ => return false,
+        };
+        self.hide();
+        crate::sys::shell_open(&target);
+        true
+    }
+
     /// One of the four things the empty pill offers.
     fn sp_pick_cat(&mut self, i: usize) {
         let mk = |e: &Entry| Hit {
@@ -6003,16 +6091,35 @@ impl Launcher {
                 self.hits = all;
             }
             2 => {
-                self.hits = (0..conv::SYSTEM.len().min(8))
-                    .map(|i| Hit {
-                        name: conv::SYSTEM[i].0.to_string(),
-                        detail: "System".into(),
-                        path: format!("sys:{i}"),
+                // p566: the app actions first, as macOS 27's Actions list (each with the app it belongs to under it),
+                // then the computer's own
+                const APP_ACTS: [(&str, &str, &str); 4] = [
+                    ("Start Timer", "Clock", "timer"),
+                    ("Create Note", "Notes", "note"),
+                    ("Send Email", "Mail", "mail"),
+                    ("New Event", "Calendar", "event"),
+                ];
+                let mut list: Vec<Hit> = APP_ACTS
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (n, d, a))| Hit {
+                        name: n.to_string(),
+                        detail: d.to_string(),
+                        path: format!("act:{a}"),
                         kind: Kind::System,
                         spans: Vec::new(),
-                        idx: i,
+                        idx: 100 + k,
                     })
                     .collect();
+                list.extend((0..conv::SYSTEM.len().min(8)).map(|i| Hit {
+                    name: conv::SYSTEM[i].0.to_string(),
+                    detail: "System".into(),
+                    path: format!("sys:{i}"),
+                    kind: Kind::System,
+                    spans: Vec::new(),
+                    idx: i,
+                }));
+                self.hits = list;
             }
             _ => {
                 self.clip_search();
@@ -7719,10 +7826,8 @@ impl Launcher {
         // the panel: one eased value for its fade, its scale and its blur (a smooth ease in and out), so the glass,
         // the blur and the rows always move together
         // (the same curve both ways, so a panel that opens again while it closes turns round without a jump)
-        let pv = 0.5 - 0.5 * (self.sp.pk.clamp(0.0, 1.0) * std::f32::consts::PI).cos();
-        // opening: the panel swells out of the bar with a small jelly overshoot (iOS 27); closing tucks back in
-        // (as in the video: quick, no bounce)
-        let pgrow = 0.975 + 0.025 * pv;
+        // p566: its size and how much of it shows, as Apple's measure (see `panel_curve`)
+        let (pgrow, pv) = panel_curve(self.sp.pk, self.sp.pclose);
         // the whole launcher scales about the middle of the pill while it opens and closes
         let (ox, oy) = (cx, top_y() + PH * 0.5);
         let sbar = self.cfg.blur_bar + (self.cfg.blur_card - self.cfg.blur_bar) * card_t;

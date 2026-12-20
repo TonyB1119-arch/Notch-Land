@@ -1413,7 +1413,14 @@ impl Launcher {
         self.last_tick = now;
         let snap = !self.cfg.animate;
         let open_to = if self.open { 1.0 } else { 0.0 };
-        let dur = if self.open { 0.22 } else { 0.17 };
+        // p566: the Mac 27 look comes and goes as quickly as Apple's (0.10 s in, 0.065 s out, measured frame by frame);
+        // its shape and its grow-in stay as they were
+        let dur = match (self.mac27_on(), self.open) {
+            (true, true) => 0.10,
+            (true, false) => 0.065,
+            (false, true) => 0.22,
+            (false, false) => 0.17,
+        };
         self.anim = if snap { open_to } else { logic::toward(self.anim, open_to, dt / dur) };
         let lt = self.list_target();
         self.lh = if snap { lt } else { logic::follow(self.lh, lt, dt, 15.0, 0.3) };
@@ -2239,6 +2246,12 @@ impl Launcher {
             return;
         }
         let Some(h) = self.cur().cloned() else { return };
+        // p566: an app action from the Actions list (macOS 27's: Start Timer, Create Note, Send Email, New Event)
+        // (never past here: the computer's own actions below would take it for one of theirs)
+        if let Some(what) = h.path.strip_prefix("act:") {
+            self.sp_app_action(what);
+            return;
+        }
         let acts = actions(&h);
         let a = acts[self.act.min(acts.len() - 1)];
         // choosing where an action goes: Enter finishes it
@@ -5188,14 +5201,15 @@ fn run_system(i: usize) {
         4 => ("shutdown.exe", &["/s", "/t", "0"]),
         5 => ("shutdown.exe", &["/l"]),
         6 => ("powershell.exe", &["-NoProfile", "-Command", "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"]),
-        _ => (
-            "powershell.exe",
+        // p566: only Toggle dark mode's own place turns the theme round (any number it did not know did before)
+        7 => ("powershell.exe",
             &[
                 "-NoProfile",
                 "-Command",
                 "$p='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'; $n=1-(Get-ItemProperty $p).AppsUseLightTheme; Set-ItemProperty $p AppsUseLightTheme $n; Set-ItemProperty $p SystemUsesLightTheme $n",
             ],
         ),
+        _ => return,
     };
     let _ = std::process::Command::new(prog).args(args).creation_flags(NO_WINDOW).spawn();
 }

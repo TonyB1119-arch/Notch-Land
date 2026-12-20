@@ -30,7 +30,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, GetDC, GetMonitorInfoW, GetPixel, ReleaseDC, SetWindowRgn, HMONITOR, MONITORINFO,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ, HMONITOR,
+    MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -951,6 +953,25 @@ fn draw_gallery26(
         Rect::new(wn.x + 18.0, wn.y + 42.0, wn.w * 0.52, 100.0),
         &TextStyle::new(12.5, Color::white(0.82)).top().wrap(),
     );
+    // p566: Reset Control Center, under the words (the first click asks)
+    {
+        let rr = Rect::new(wn.x + 18.0, wn.bottom() - 36.0, 172.0, 24.0);
+        let armed = RESET_ARMED.load(Ordering::Relaxed);
+        let a = if armed {
+            0.24
+        } else if hot == Some(Hit::ResetC) {
+            0.18
+        } else {
+            0.11
+        };
+        p.fill_rounded(rr, 12.0, Color::white(a));
+        p.text(
+            if armed { "Click Again to Reset" } else { "Reset Control Center" },
+            rr,
+            &TextStyle::new(12.0, white).medium().center(),
+        );
+        lay.hits.push((rr, Hit::ResetC));
+    }
     let pic = Rect::new(wn.right() - 16.0 - 200.0, wn.y + 16.0, 200.0, wn.h - 32.0);
     if let Some(g) = p.path(|b| b.smooth_rounded_rect(pic, 12.0)) {
         p.fill_geometry_vgrad(
@@ -1150,6 +1171,21 @@ fn draw_gallery(
         p.icon(*icon, Rect::centered(row.x + 17.0, row.cy(), 15.0, 15.0), Color::white(0.85));
         p.text(name, Rect::new(row.x + 34.0, row.y, row.w - 38.0, row.h), &TextStyle::new(13.0, white).medium());
         lay.hits.push((row, hk));
+    }
+    // p566: Reset Control Center, at the foot of the side bar (the first click asks)
+    {
+        let rr = Rect::new(side.x + 6.0, side.bottom() - 42.0, side.w - 12.0, 32.0);
+        let armed = RESET_ARMED.load(Ordering::Relaxed);
+        if armed || hot == Some(Hit::ResetC) {
+            p.fill_rounded(rr, 10.0, Color::white(if armed { 0.16 } else { 0.07 }));
+        }
+        p.icon(Icon::Refresh, Rect::centered(rr.x + 17.0, rr.cy(), 15.0, 15.0), Color::white(0.85));
+        p.text(
+            if armed { "Click Again to Reset" } else { "Reset Control Center" },
+            Rect::new(rr.x + 34.0, rr.y, rr.w - 38.0, rr.h),
+            &TextStyle::new(12.5, white).medium(),
+        );
+        lay.hits.push((rr, Hit::ResetC));
     }
     // the controls of that kind (only the ones not yet in the Control Center)
     let area = Rect::new(side.right() + 18.0, r.y + 18.0, r.right() - side.right() - 36.0, r.h - 18.0 - 64.0);
@@ -1430,6 +1466,8 @@ enum Act {
     Level(bool, u8),
     /// Start a timer for this many seconds (0 stops it); the panel stays open.
     Timer(u32),
+    /// p566: start or stop the stopwatch (0), or reset it (1); the panel stays open.
+    Stopwatch(u8),
     /// A power mode: 0 balanced, 1 best performance, 2 battery saver; the panel stays open.
     Power(u8),
     /// Turn the screens off.
@@ -1641,9 +1679,12 @@ enum Ctl {
     Clipboard,
     Tile,
     Audio,
+    /// p566: a stopwatch, and a new quick note (as macOS 27's controls).
+    Stopwatch,
+    Note,
 }
 
-const ALL_CTL: [Ctl; 21] = [
+const ALL_CTL: [Ctl; 23] = [
     Ctl::Wifi,
     Ctl::Bluetooth,
     Ctl::AirDrop,
@@ -1665,6 +1706,8 @@ const ALL_CTL: [Ctl; 21] = [
     Ctl::Clipboard,
     Ctl::Tile,
     Ctl::Audio,
+    Ctl::Stopwatch,
+    Ctl::Note,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1721,6 +1764,8 @@ fn ctl_label(c: Ctl) -> &'static str {
         Ctl::Clipboard => "Clipboard",
         Ctl::Tile => "Tile Windows",
         Ctl::Audio => "Mute",
+        Ctl::Stopwatch => "Stopwatch",
+        Ctl::Note => "Quick Note",
     }
 }
 
@@ -1915,6 +1960,34 @@ fn read_layout() -> (Vec<(Ctl, Sz)>, Vec<(Wid, Sz)>) {
 /// The timer: when it ends and how long it was set for.
 static TIMER: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 
+/// p566: the stopwatch control: since when it runs (None: stopped) and the seconds it had run before that.
+static STOPWATCH: Mutex<(Option<Instant>, f32)> = Mutex::new((None, 0.0));
+
+/// p566: Reset Control Center was clicked once (the next click does it).
+static RESET_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// p566: Sticky Notes, started as Windows' Start menu starts it (a new note opens).
+const STICKY: &str = "shell:AppsFolder\\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App";
+
+/// p566: the stopwatch: seconds on it, and whether it runs.
+fn stopwatch() -> (f32, bool) {
+    let Ok(g) = STOPWATCH.lock() else { return (0.0, false) };
+    let (since, acc) = *g;
+    (acc + since.map_or(0.0, |t| t.elapsed().as_secs_f32()), since.is_some())
+}
+
+/// p566: start or stop the stopwatch (0), or put it back to nought (1).
+fn stopwatch_act(k: u8) {
+    if let Ok(mut g) = STOPWATCH.lock() {
+        let (since, acc) = *g;
+        *g = match (k, since) {
+            (0, Some(t)) => (None, acc + t.elapsed().as_secs_f32()),
+            (0, None) => (Some(Instant::now()), acc),
+            _ => (None, 0.0),
+        };
+    }
+}
+
 /// Seconds left and the length it was set for (None: no timer is running).
 fn timer_state() -> Option<(f32, u32)> {
     let g = TIMER.lock().ok()?;
@@ -2002,6 +2075,12 @@ fn ctl_info(c: Ctl, battery: Option<(u8, bool)>) -> (Option<Icon>, &'static str,
         Ctl::Clipboard => (Some(Icon::Clipboard), "Clipboard", String::new(), false),
         Ctl::Tile => (Some(Icon::Copy), "Tile", String::new(), false),
         Ctl::Audio => (Some(Icon::Mute), "Mute", String::new(), false),
+        Ctl::Stopwatch => {
+            let (t, run) = stopwatch();
+            let sub = if run || t > 0.0 { mmss(t.floor()) } else { String::new() };
+            (Some(if run { Icon::Pause } else { Icon::Play }), "Stopwatch", sub, run)
+        }
+        Ctl::Note => (Some(Icon::Edit), "Quick Note", String::new(), false),
         Ctl::Media | Ctl::Display | Ctl::Sound => (None, "", String::new(), false),
     }
 }
@@ -2244,6 +2323,8 @@ enum Hit {
     SizePick(usize),
     /// A kind of control in the gallery's side bar.
     GalKind(usize),
+    /// p566: Reset Control Center (in the gallery).
+    ResetC,
     Gear,
 }
 
@@ -4226,6 +4307,7 @@ impl MenuBar {
                     let _ = hidden_out("powercfg", &["/setactive", guid]);
                 });
             }
+            Act::Stopwatch(k) => stopwatch_act(*k),
             Act::DisplayOff => unsafe {
                 // everything on the desktop gets the "monitor off" request (2 = off)
                 let _ = PostMessageW(Some(HWND(0xFFFF as *mut _)), WM_SYSCOMMAND, WPARAM(0xF170), LPARAM(2));
@@ -4386,6 +4468,10 @@ impl MenuBar {
     fn activate(&mut self, h: Hit) {
         // any click puts the size menu away (a pick in it first sets the size)
         let size_menu = SIZE_MENU.lock().ok().and_then(|mut g| g.take());
+        // p566: any other click takes back the first click on Reset Control Center
+        if h != Hit::ResetC {
+            RESET_ARMED.store(false, Ordering::Relaxed);
+        }
         match h {
             Hit::SizePick(n) => {
                 let sz = [Sz::S, Sz::M, Sz::L][n.min(2)];
@@ -4461,6 +4547,16 @@ impl MenuBar {
                 }
             }
             Hit::AddCtl => self.go_to(Panel::AddCtl, false),
+            // p566: Reset Control Center (the second click does it): the standard controls in their standard sizes
+            Hit::ResetC => {
+                if RESET_ARMED.swap(false, Ordering::Relaxed) {
+                    self.ctls = default_ctls();
+                    self.save_layout();
+                    self.relayout();
+                } else {
+                    RESET_ARMED.store(true, Ordering::Relaxed);
+                }
+            }
             Hit::WTile(i) => self.cycle_wid(i),
             Hit::WRemove(i) => {
                 if i < self.wids.len() {
@@ -5001,6 +5097,9 @@ impl MenuBar {
                 // the clock card shows the seconds; the timer counts down in the control center
                 let timer = timer_tick();
                 let timer_shown = timer && matches!(self.open, Some(Panel::Control | Panel::Ctl(Ctl::Timer)));
+                // p566: the stopwatch shows its time running (once a second, only while it runs and shows)
+                let timer_shown = timer_shown
+                    || (stopwatch().1 && matches!(self.open, Some(Panel::Control | Panel::Ctl(Ctl::Stopwatch))));
                 if changed || load_changed || timer_shown || self.open == Some(Panel::Clock) {
                     self.redraw(gfx);
                 }
@@ -5072,6 +5171,7 @@ impl MenuBar {
             | Act::Level(..)
             | Act::Power(_)
             | Act::Timer(_)
+            | Act::Stopwatch(_)
             | Act::Join(_)
             | Act::Leave => {
                 if let Act::Radio(w) = &act {
@@ -5475,6 +5575,12 @@ impl MenuBar {
             Ctl::Bluetooth if sz == Sz::S => self.toggle_radio(false),
             Ctl::Dark if sz == Sz::S => self.activate(Hit::Dark),
             Ctl::Audio if sz == Sz::S => send_keys(false, false, false, false, 0xAD),
+            // p566: the small stopwatch starts and stops with a click; Quick Note opens a new note at once
+            Ctl::Stopwatch if sz == Sz::S => stopwatch_act(0),
+            Ctl::Note => {
+                self.open_panel(None);
+                self.perform(&Act::Run(STICKY.to_string()));
+            }
             _ => self.open_ctl_menu(c),
         }
     }
@@ -5661,6 +5767,26 @@ impl MenuBar {
                 v.push(it("Minimize", "", Act::WinKey(0x28)));
                 v.push(sep());
                 v.push(it("Snap Layouts", "", Act::WinKey(0x5A)));
+            }
+            Ctl::Stopwatch => {
+                let (t, run) = stopwatch();
+                v.push(dim(&format!("Stopwatch: {}", mmss(t.floor()))));
+                v.push(sep());
+                let start = if run {
+                    "Stop"
+                } else if t > 0.0 {
+                    "Resume"
+                } else {
+                    "Start"
+                };
+                v.push(it(start, "", Act::Stopwatch(0)));
+                if t > 0.0 {
+                    v.push(it("Reset", "", Act::Stopwatch(1)));
+                }
+            }
+            Ctl::Note => {
+                v.push(it("New Sticky Note", "", run(STICKY)));
+                v.push(it("Notepad", "", run("notepad.exe")));
             }
             Ctl::Audio => {
                 v.push(it("Mute or Unmute", "", keys(false, false, false, 0xAD)));
@@ -7559,33 +7685,72 @@ fn focus_or_launch(path: &str) {
 /// How bright the screen is under each half of the bar (0 dark .. 1 light), from a row of points just inside the
 /// top edge. The middle is left out: that is the notch.
 unsafe fn sample_luma(px: (i32, i32, i32, i32), scale: f32, win_w: f32, notch_half: f32) -> (Option<f32>, Option<f32>) {
-    let dc = GetDC(None);
-    if dc.is_invalid() {
-        return (None, None);
-    }
+    // p566: one read of the screen: the 16 points (8 each side of the notch) lie on one line, so that line is copied
+    // once and the same points are looked at (16 single-pixel reads each made Windows hand the picture back again)
     let mid = win_w * 0.5;
-    let mut out = [None, None];
-    for (side, slot) in out.iter_mut().enumerate() {
-        let (a, b) = if side == 0 { (win_w * 0.03, mid - notch_half) } else { (mid + notch_half, win_w * 0.97) };
+    let sides = [(win_w * 0.03, mid - notch_half), (mid + notch_half, win_w * 0.97)];
+    let mut xs = [[None::<i32>; 8]; 2];
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for (side, &(a, b)) in sides.iter().enumerate() {
         if b <= a {
             continue;
         }
-        let (mut sum, mut n) = (0.0f32, 0u32);
         for i in 0..8 {
             let x = px.0 + ((a + (b - a) * (i as f32 + 0.5) / 8.0) * scale) as i32;
-            let c = GetPixel(dc, x, px.1 + 1).0;
-            if c == 0xFFFF_FFFF {
-                continue;
-            }
-            let (r, g, bl) = ((c & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, ((c >> 16) & 0xFF) as f32);
-            sum += (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255.0;
-            n += 1;
-        }
-        if n > 0 {
-            *slot = Some(sum / n as f32);
+            xs[side][i] = Some(x);
+            lo = lo.min(x);
+            hi = hi.max(x);
         }
     }
-    ReleaseDC(None, dc);
+    if hi < lo {
+        return (None, None);
+    }
+    let w = hi - lo + 1;
+    let screen = GetDC(None);
+    if screen.is_invalid() {
+        return (None, None);
+    }
+    let hdc = CreateCompatibleDC(Some(screen));
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut out = [None, None];
+    if let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        if !bits.is_null() {
+            let old = SelectObject(hdc, HGDIOBJ(bmp.0));
+            // (a plain copy, as a single-pixel read sees the screen)
+            if BitBlt(hdc, 0, 0, w, 1, Some(screen), lo, px.1 + 1, SRCCOPY).is_ok() {
+                let line = std::slice::from_raw_parts(bits as *const u32, w as usize);
+                for (side, slot) in out.iter_mut().enumerate() {
+                    let (mut sum, mut n) = (0.0f32, 0u32);
+                    for x in xs[side].iter().flatten() {
+                        // (blue, green, red from the low byte up)
+                        let c = line[(x - lo) as usize];
+                        let (bl, g, r) = ((c & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, ((c >> 16) & 0xFF) as f32);
+                        sum += (0.2126 * r + 0.7152 * g + 0.0722 * bl) / 255.0;
+                        n += 1;
+                    }
+                    if n > 0 {
+                        *slot = Some(sum / n as f32);
+                    }
+                }
+            }
+            SelectObject(hdc, old);
+        }
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+    }
+    let _ = DeleteDC(hdc);
+    ReleaseDC(None, screen);
     (out[0], out[1])
 }
 

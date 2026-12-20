@@ -5357,6 +5357,8 @@ impl App {
             if let Some(d) = self.desk.as_mut() {
                 d.recover(&self.gfx);
             }
+            // p566: and the Siri window (it stayed frozen)
+            crate::launcher::mac27::siri::recover(&self.gfx);
             self.snap_all = None;
             self.snap_pages = None;
             if let Ok(r) = Res::new(&self.gfx) {

@@ -98,6 +98,9 @@ struct Hot {
     side_search: Option<Rect>,
     /// p563: the side list's button (puts it away, or brings it back).
     side_toggle: Option<Rect>,
+    /// p566: the yellow and green window lights (the red one is `close`).
+    min: Option<Rect>,
+    zoom: Option<Rect>,
 }
 
 struct Win {
@@ -151,6 +154,13 @@ struct Win {
     side_at: Option<Instant>,
     side_quick: bool,
     tracking: bool,
+    /// p566: the answer copied last, and when (its button shows a tick for a moment).
+    copied: Option<(usize, Instant)>,
+    /// p566: the pointer is over the three window lights (their signs show), the window is the one in front (they are
+    /// grey when not), and where the window was before the green light filled the screen with it.
+    lights_on: bool,
+    active: bool,
+    zoom_from: Option<(i32, i32, i32, i32)>,
 }
 
 thread_local! {
@@ -295,6 +305,10 @@ pub fn open(
         side_at: None,
         side_quick: false,
         tracking: false,
+        copied: None,
+        lights_on: false,
+        active: true,
+        zoom_from: None,
     };
     if chats {
         win.show_list();
@@ -308,7 +322,7 @@ pub fn open(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
-        SetTimer(Some(hwnd), T_BEAT, 450, None);
+        SetTimer(Some(hwnd), T_BEAT, 530, None);
         if win.from.is_some() {
             SetTimer(Some(hwnd), T_GROW, 15, None);
         }
@@ -395,6 +409,21 @@ extern "system" fn siri_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+/// p566: after Windows lost the graphics device (a driver update, waking from sleep): the open window draws with the new
+/// one (it stayed frozen until it was closed before).
+pub fn recover(gfx: &Gfx) {
+    WIN.with(|cell| {
+        let Ok(mut g) = cell.try_borrow_mut() else { return };
+        if let Some(win) = g.as_mut() {
+            let _ = win.host.set_rendering_device(gfx);
+            if let Ok(r) = Res::new(gfx) {
+                win.res = r;
+            }
+            win.draw(gfx);
+        }
+    });
+}
+
 /// A message for the Siri window (None: not ours, or nothing to do).
 pub fn handle(gfx: &Gfx, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     WIN.with(|cell| {
@@ -441,6 +470,8 @@ impl Win {
                     self.hot.compose,
                     self.hot.side_search,
                     self.hot.side_toggle,
+                    self.hot.min,
+                    self.hot.zoom,
                 ]
                 .iter()
                 .flatten()
@@ -491,6 +522,18 @@ impl Win {
                 if self.hot.close.is_some_and(|r| r.contains(x, y)) {
                     return (Some(LRESULT(0)), true);
                 }
+                // p566: the yellow light puts the window in the taskbar; the green one fills the screen with it, and back
+                if self.hot.min.is_some_and(|r| r.contains(x, y)) {
+                    self.lights_on = false;
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    }
+                    return (Some(LRESULT(0)), false);
+                }
+                if self.hot.zoom.is_some_and(|r| r.contains(x, y)) {
+                    self.zoom(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 // p561: the side list: a new chat, its search, and its cards
                 if self.split {
                     if self.hot.compose.is_some_and(|r| r.contains(x, y)) {
@@ -502,6 +545,16 @@ impl Win {
                     if self.hot.side_search.is_some_and(|r| r.contains(x, y)) {
                         super::btn_fire("s-search");
                         self.side_search = !self.side_search;
+                        // p566: the search is at the top right of the chat now: with the side list put away, it comes back
+                        // to show what is found
+                        if self.side_search && self.side_hide {
+                            self.side_hide = false;
+                            self.side_open = self.side_open.max(self.peek);
+                            self.peek_on = false;
+                            self.peek = 0.0;
+                            SIDE_PREF.with(|c| c.set((self.side_w, self.side_hide)));
+                            self.kick();
+                        }
                         self.side_q.clear();
                         self.side_scroll = 0.0;
                         self.draw(gfx);
@@ -577,6 +630,8 @@ impl Win {
                 {
                     if let Some(t) = self.turns.get(i) {
                         clip::set_text(self.hwnd, &t.a);
+                        // (p566: a tick in its place for a moment)
+                        self.copied = Some((i, Instant::now()));
                     }
                 }
                 self.draw(gfx);
@@ -717,12 +772,15 @@ impl Win {
                 if want_fast != self.fast {
                     self.fast = want_fast;
                     unsafe {
-                        SetTimer(Some(self.hwnd), T_BEAT, if want_fast { 33 } else { 450 }, None);
+                        SetTimer(Some(self.hwnd), T_BEAT, if want_fast { 33 } else { 530 }, None);
                     }
                 }
                 // (the caret only pulses in the window being typed in: nothing to show while it is in the background)
                 let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == self.hwnd;
-                if want_fast || front {
+                // p566: nothing to draw while the window is put away in the taskbar (it drew 30 times a second while an
+                // answer was awaited); it draws again as it comes back
+                let down = unsafe { IsIconic(self.hwnd) }.as_bool();
+                if !down && (want_fast || front) {
                     self.draw(gfx);
                 }
                 (Some(LRESULT(0)), false)
@@ -736,6 +794,15 @@ impl Win {
                         let _ = SetCapture(self.hwnd);
                     }
                     return (Some(LRESULT(0)), false);
+                }
+                (None, false)
+            }
+            // p566: the three lights show their signs while the pointer is over them
+            WM_MOUSEMOVE if !self.split => {
+                let (x, y) = self.pt(lp);
+                self.track_leave();
+                if self.lights_hover(x, y) {
+                    self.draw(gfx);
                 }
                 (None, false)
             }
@@ -763,7 +830,8 @@ impl Win {
                     return (Some(LRESULT(0)), false);
                 }
                 let on = self.near_div(x, y);
-                let mut redraw = on != self.div_hot;
+                let lit = self.lights_hover(x, y);
+                let mut redraw = on != self.div_hot || lit;
                 self.div_hot = on;
                 // put away, the side list peeks in over the chat while the pointer is at the window's left edge, and goes
                 // once the pointer leaves it
@@ -783,6 +851,7 @@ impl Win {
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 let mut redraw = std::mem::replace(&mut self.div_hot, false);
+                redraw |= std::mem::replace(&mut self.lights_on, false);
                 if self.peek_on && !self.side_drag {
                     self.peek_on = false;
                     self.kick();
@@ -816,6 +885,21 @@ impl Win {
                 self.draw(gfx);
                 (Some(LRESULT(0)), false)
             }
+            // p566: Windows' light or dark mode may have changed: the window follows at once, even in the background
+            WM_SETTINGCHANGE => {
+                forget_light();
+                self.draw(gfx);
+                (None, false)
+            }
+            // p566: in front or behind: the window lights are coloured, or grey
+            WM_ACTIVATE => {
+                let on = (wp.0 & 0xFFFF) != 0;
+                if on != self.active {
+                    self.active = on;
+                    self.draw(gfx);
+                }
+                (None, false)
+            }
             WM_CLOSE => (Some(LRESULT(0)), true),
             _ => (None, false),
         }
@@ -840,6 +924,56 @@ impl Win {
     /// How tall the bottom is: the box, and the chips over it when there are files.
     fn foot(&self) -> f32 {
         FOOT + if self.atts.is_empty() { 0.0 } else { CHIPS }
+    }
+
+    /// p566: Windows says when the pointer leaves the window (asked once, until it has).
+    fn track_leave(&mut self) {
+        if !self.tracking {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking = true;
+        }
+    }
+
+    /// p566: the pointer over the three window lights (their signs show). True when that changed.
+    fn lights_hover(&mut self, x: f32, y: f32) -> bool {
+        let on = Rect::new(LIGHTS_X - 9.0, 19.0, 58.0, 22.0).contains(x, y);
+        on != std::mem::replace(&mut self.lights_on, on)
+    }
+
+    /// p566: the green light: the window fills the screen's work area (a small margin round it, as macOS's zoom), or
+    /// goes back to the size and the place it had.
+    fn zoom(&mut self, gfx: &Gfx) {
+        let (x, y, w, h) = match self.zoom_from.take() {
+            Some(r) => r,
+            None => {
+                let mut wr = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(self.hwnd, &mut wr);
+                }
+                self.zoom_from = Some((wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+                let (ax, ay, aw, ah) = work_area();
+                let m = (8.0 * self.scale).round() as i32;
+                (ax + m, ay + m, aw - 2 * m, ah - 2 * m)
+            }
+        };
+        let (w, h) = (w.max(8), h.max(8));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let _ = self.host.resize(w, h);
+        self.w = w as f32 / self.scale;
+        self.h = h as f32 / self.scale;
+        self.side_w = self.side_w.clamp(SIDE_MIN, SIDE_MAX.min(self.w - 380.0).max(SIDE_MIN));
+        self.lights_on = false;
+        self.draw(gfx);
     }
 
     /// p563: how far the chat is pushed right by the side list (its width while it is shown, less while it slides).
@@ -1163,7 +1297,9 @@ impl Win {
         let (lay, side_w, open_k) = (self.lay(), self.side_w, side_ease(self.side_open));
         let peek_k = if self.side_hide { side_ease(self.peek) } else { 0.0 };
         let t = self.born.elapsed().as_secs_f32();
-        let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU / 1.1).cos();
+        // p566: the text cursor blinks evenly, on and off every 0.53 s (it was a 1.1 s pulse drawn every 0.45 s, so it
+        // jumped about)
+        let pulse = if (t / 0.53).floor() as i64 % 2 == 0 { 1.0 } else { 0.0 };
         let waiting = self.pending.is_some();
         // (the thinking words' own clock: from when the question went out)
         let wait_t = WAIT_AT.with(|c| {
@@ -1575,11 +1711,16 @@ impl Win {
                             }
                             y += ah;
                             if !a.is_empty() {
-                                let cp = Rect::centered(area.x + 11.0, y + 17.0, 22.0, 22.0);
-                                // (in a faint capsule, as the share and more buttons are in macOS 27)
-                                p.fill_rounded(Rect::new(cp.x - 9.0, cp.y - 5.0, 40.0, 32.0), 16.0, Color::white(0.06));
-                                p.icon(Icon::Copy, cp, Color::white(0.55));
-                                hot.copies.push((cp.expand(6.0), i));
+                                // p566: in a faint capsule that starts where the answer's words do (as macOS 27
+                                // has it; it was cut off at the left), and a tick for a moment once it is copied
+                                let cap = Rect::new(area.x, y + 2.0, 42.0, 30.0);
+                                p.fill_rounded(cap, 15.0, Color::white(0.04));
+                                let cp = Rect::centered(cap.cx(), cap.cy(), 18.0, 18.0);
+                                let done =
+                                    self.copied.is_some_and(|(ci, at)| ci == i && at.elapsed().as_secs_f32() < 1.4);
+                                let (ic, ia) = if done { (Icon::Check, 0.85) } else { (Icon::Copy, 0.62) };
+                                p.icon(ic, cp, Color::white(ia));
+                                hot.copies.push((cap.expand(2.0), i));
                                 y += 34.0;
                             }
                             y += 18.0;
@@ -1726,7 +1867,10 @@ impl Win {
                 // p561: beside the side list: a new chat at the top left of the chat (no back: the list is always there)
                 if self.split {
                     // (p563: right of the side list's button while the list is put away)
-                    let nb = Rect::centered(lay + 34.0 + 46.0 * (1.0 - open_k), 30.0, 36.0, 36.0);
+                    // (p566: right of the side list's button, which is right of the window lights, while the list is put
+                    // away)
+                    let nb =
+                        Rect::centered(lay + 34.0 + (LIGHTS_X + 78.0 + 46.0 - 34.0) * (1.0 - open_k), 30.0, 36.0, 36.0);
                     glass_btn(&mut p, nb, false);
                     let na = super::btn_age("s-new");
                     let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
@@ -1775,23 +1919,40 @@ impl Win {
                         hot.side_search = ph.side_search;
                     }
                     // p563: the side list's button: puts it away, or brings it back
-                    let tb = Rect::centered(34.0, 30.0, 36.0, 36.0);
+                    // p566: at the side list's top right while it shows (where Apple's Siri app has its round button),
+                    // sliding to just right of the window lights as the list goes
+                    let tb_x = LIGHTS_X + 78.0 + (side_w - 34.0 - LIGHTS_X - 78.0) * open_k;
+                    let tb = Rect::centered(tb_x, 30.0, 36.0, 36.0);
                     glass_btn(&mut p, tb, false);
                     side_glyph(&mut p, tb.cx(), tb.cy(), white, super::btn_press(super::btn_age("s-side")));
                     hot.side_toggle = Some(tb.expand(4.0));
                 }
                 if !self.split && (!listing || !self.turns.is_empty()) {
-                    let back = Rect::centered(34.0, 30.0, 36.0, 36.0);
+                    // (p566: right of the window lights)
+                    let back = Rect::centered(LIGHTS_X + 78.0, 30.0, 36.0, 36.0);
                     glass_btn(&mut p, back, false);
                     // back: the arrow nudges the way it goes
                     let ba = super::btn_age("s-back");
                     chevron_left(&mut p, back.cx() - 4.0 * super::btn_bump(ba, 0.35), back.cy(), white);
                     hot.back = Some(back.expand(4.0));
                 }
-                let close = Rect::centered(w - 34.0, 30.0, 36.0, 36.0);
-                glass_btn(&mut p, close, false);
-                p.icon(Icon::Close, close.inset(11.0), Color::white(0.85));
-                hot.close = Some(close.expand(4.0));
+                // p566: the search at the top right of the chat, as Apple's Siri app (it was at the side list's top)
+                if self.split {
+                    let sb = Rect::centered(w - 34.0, 30.0, 36.0, 36.0);
+                    glass_btn(&mut p, sb, self.side_search);
+                    let sa = super::btn_age("s-search");
+                    let k = 0.85 * super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35));
+                    magnifier(&mut p, sb.cx(), sb.cy(), k, white);
+                    hot.side_search = Some(sb.expand(4.0));
+                }
+                // p566: close, minimise and zoom: the three window lights at the top left, as macOS (no x at the right)
+                let flip = crate::gfx::grey_flip();
+                crate::gfx::set_grey_flip(false);
+                traffic_lights(&mut p, LIGHTS_X, 30.0, self.lights_on, self.active, apps_light());
+                crate::gfx::set_grey_flip(flip);
+                hot.close = Some(Rect::centered(LIGHTS_X, 30.0, 19.0, 22.0));
+                hot.min = Some(Rect::centered(LIGHTS_X + 20.0, 30.0, 19.0, 22.0));
+                hot.zoom = Some(Rect::centered(LIGHTS_X + 40.0, 30.0, 19.0, 22.0));
                 if rounded {
                     p.pop_round_clip();
                 }
@@ -1852,14 +2013,8 @@ fn side_panel(
 ) -> (f32, f32) {
     const GAP: f32 = 10.0;
     const PAD: f32 = 14.0;
-    let white = Color::white(0.96);
-    // (p563: right of the side list's button)
-    p.text("Siri", Rect::new(62.0, 10.0, 160.0, 40.0), &TextStyle::new(22.0, white).weight(700));
-    let sb = Rect::centered(sw - 34.0, 30.0, 36.0, 36.0);
-    glass_btn(p, sb, searching);
-    let sa = super::btn_age("s-search");
-    magnifier(p, sb.cx(), sb.cy(), 0.85 * super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35)), white);
-    hot.side_search = Some(sb.expand(4.0));
+    // p566: the side list's top holds the window lights at the left and its own button at the right, as Apple's Siri
+    // app (no title; its search is at the top right of the chat now)
     let mut top = HEAD + 2.0;
     if searching {
         let fr = Rect::new(PAD, HEAD, sw - PAD * 2.0, 36.0);
@@ -2105,13 +2260,28 @@ static FROST_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// touch of light across its top half and the glass rim; lighter than the buttons, so the window still shows faintly
 /// through it.
 fn glass_bar(p: &mut Painter, r: Rect, rad: f32) {
-    p.fill_rounded(Rect::new(r.x - 1.0, r.y + 0.5, r.w + 2.0, r.h + 2.0), rad + 1.0, Color::black(0.18));
-    p.fill_rounded(r, rad, Color::black(0.60));
-    p.fill_rounded(r, rad, Color::rgba(0.20, 0.20, 0.22, 0.55));
-    if let Some(g) = p.path(|b| super::rr(b, r, rad)) {
-        p.fill_geometry_vgrad(&g, r.y, r.bottom(), &[(0.0, Color::white(0.08)), (0.5, Color::white(0.0))]);
+    // p566: flat, as Apple's "Ask Siri" box is (a little lighter than a dark window, a breath of grey in a light one),
+    // with the buttons' fine edge (brightest at the top and the bottom) and no gloss
+    let light = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
+    p.fill_rounded(r, rad, if light { Color::black(0.03) } else { Color::white(0.075) });
+    if let Some(g) = p.path(|b| {
+        b.rounded_rect(r, rad, true);
+        b.rounded_rect(r.inset(1.0), (rad - 1.0).max(0.0), false);
+    }) {
+        let stops: &[(f32, Color)] = if light {
+            &[(0.0, Color::black(0.06)), (0.5, Color::black(0.07)), (1.0, Color::black(0.11))]
+        } else {
+            &[
+                (0.0, Color::white(0.15)),
+                (0.3, Color::white(0.05)),
+                (0.7, Color::white(0.05)),
+                (1.0, Color::white(0.11)),
+            ]
+        };
+        p.fill_geometry_vgrad(&g, r.y, r.bottom(), stops);
     }
-    super::rim(p, r, rad, 0.8);
+    crate::gfx::set_grey_flip(light);
 }
 
 /// A round button of glass (lit while its mode is on).
@@ -2123,32 +2293,41 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     // (greys are not turned round for it); its icon, drawn after it, is.
     let light = crate::gfx::grey_flip();
     crate::gfx::set_grey_flip(false);
-    p.fill_circle(cx, cy + 1.2, rad + 0.8, Color::black(if light { 0.12 } else { 0.30 }));
-    if !p.lens_under(cx, cy, rad, 1.0) {
-        let plain = if light { Color::rgba(0.96, 0.96, 0.97, 1.0) } else { Color::rgba(0.20, 0.20, 0.21, 1.0) };
+    // p566: as Apple's measure (macOS 27's Siri window and panel): a flat tint over the bent picture (about a tenth
+    // white in dark mode, a breath of grey in light mode), a fine line of light round the edge, brightest at the top and
+    // the bottom, and a faint shadow below it; no shading inside. In the header (a flat colour that nothing scrolls
+    // under) the lens would bend nothing: the tint goes straight over the window there, which looks the same and saves
+    // the graphics card a copy and a bend per button each frame
+    let flat = r.bottom() <= HEAD;
+    if !flat && !p.lens_under(cx, cy, rad, 1.0) {
+        let db = crate::gfx::DARK_BASE;
+        let plain = if light { Color::rgba(1.0, 1.0, 1.0, 1.0) } else { Color::rgba(db, db, db, 1.0) };
         p.fill_circle(cx, cy, rad, plain);
     }
     let tint = match (light, lit) {
-        (true, false) => Color::white(0.35),
-        (true, true) => Color::black(0.08),
-        (false, false) => Color::white(0.06),
-        (false, true) => Color::white(0.16),
+        (true, false) => Color::black(0.03),
+        (true, true) => Color::black(0.085),
+        (false, false) => Color::white(0.10),
+        (false, true) => Color::white(0.20),
     };
     p.fill_circle(cx, cy, rad, tint);
-    super::dome(p, cx, cy, rad, if light { 0.55 } else { 0.85 });
-    if light {
-        p.stroke_circle(cx, cy, rad - 0.25, 0.5, Color::black(0.14));
-    } else {
-        super::rim(p, r, rad, 0.9);
-    }
+    super::glass_ring(p, cx, cy, rad, 1.0, light);
+    super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
     crate::gfx::set_grey_flip(light);
+}
+
+thread_local! {
+    /// Whether Windows' apps are in light mode, and when that was read.
+    static LIGHT: std::cell::Cell<(bool, Option<Instant>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// p566: read the mode again at the next frame (Windows said its settings changed).
+fn forget_light() {
+    LIGHT.with(|c| c.set((false, None)));
 }
 
 /// p565: Windows' apps are set to light mode (read again at most once a second).
 fn apps_light() -> bool {
-    thread_local! {
-        static LIGHT: std::cell::Cell<(bool, Option<Instant>)> = const { std::cell::Cell::new((false, None)) };
-    }
     LIGHT.with(|c| {
         let (v, at) = c.get();
         if at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
@@ -2185,6 +2364,57 @@ fn chevron_left(p: &mut Painter, cx: f32, cy: f32, c: Color) {
 }
 
 /// A magnifying glass, `k` times its usual size.
+/// p566: where the first of the three window lights sits (its middle): as far in from the side as the header's buttons
+/// are from the top, as in Apple's Siri app.
+const LIGHTS_X: f32 = 30.0;
+
+/// p566: the window's three lights as macOS draws them (Apple's Siri app, measured: 12 across, 20 apart): close,
+/// minimise and zoom, each with a slightly deeper edge. Their signs show while the pointer is over them; behind other
+/// windows they turn grey.
+fn traffic_lights(p: &mut Painter, x0: f32, cy: f32, hover: bool, active: bool, light: bool) {
+    const FILL: [(f32, f32, f32); 3] = [(1.0, 0.373, 0.341), (0.996, 0.737, 0.180), (0.157, 0.784, 0.251)];
+    const EDGE: [(f32, f32, f32); 3] = [(0.886, 0.275, 0.247), (0.882, 0.631, 0.086), (0.071, 0.675, 0.157)];
+    const INK: [(f32, f32, f32); 3] = [(0.302, 0.0, 0.0), (0.600, 0.341, 0.0), (0.0, 0.396, 0.0)];
+    for i in 0..3 {
+        let cx = x0 + i as f32 * 20.0;
+        let (f, e) = if active || hover {
+            (FILL[i], EDGE[i])
+        } else if light {
+            ((0.867, 0.867, 0.863), (0.804, 0.800, 0.808))
+        } else {
+            ((0.306, 0.306, 0.314), (0.255, 0.255, 0.263))
+        };
+        p.fill_circle(cx, cy, 6.0, Color::rgba(e.0, e.1, e.2, 1.0));
+        p.fill_circle(cx, cy, 5.5, Color::rgba(f.0, f.1, f.2, 1.0));
+        if !hover {
+            continue;
+        }
+        let ink = Color::rgba(INK[i].0, INK[i].1, INK[i].2, 0.9);
+        match i {
+            0 => {
+                p.line(cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3, 1.1, ink);
+                p.line(cx - 2.3, cy + 2.3, cx + 2.3, cy - 2.3, 1.1, ink);
+            }
+            1 => p.line(cx - 3.0, cy, cx + 3.0, cy, 1.2, ink),
+            _ => {
+                // the two arrows of zoom, pointing out to opposite corners
+                if let Some(g) = p.path(|b| {
+                    b.move_to(cx - 3.0, cy - 3.0);
+                    b.line_to(cx + 1.4, cy - 3.0);
+                    b.line_to(cx - 3.0, cy + 1.4);
+                    b.close();
+                    b.move_to(cx + 3.0, cy + 3.0);
+                    b.line_to(cx - 1.4, cy + 3.0);
+                    b.line_to(cx + 3.0, cy - 1.4);
+                    b.close();
+                }) {
+                    p.fill_geometry(&g, ink);
+                }
+            }
+        }
+    }
+}
+
 fn magnifier(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
     p.stroke_circle(cx - 1.5 * k, cy - 1.5 * k, 6.5 * k, 2.2 * k, c);
     p.line(cx + 3.3 * k, cy + 3.3 * k, cx + 8.0 * k, cy + 8.0 * k, 2.4 * k, c);
