@@ -1022,13 +1022,6 @@ impl Launcher {
         self.draw(gfx);
     }
 
-    /// The fingers left the touchpad: open the window the switcher stopped on.
-    pub fn windows_finish(&mut self) {
-        if self.open && self.mode == Mode::Windows {
-            self.windows_commit();
-        }
-    }
-
     /// Bring the chosen window to the front and put the switcher away.
     fn windows_commit(&mut self) {
         let Some(h) = self.wn.get(self.wn_sel).map(|w| w.hwnd) else { return };
@@ -1230,6 +1223,8 @@ impl Launcher {
         self.switch = None;
         self.stop_pick();
         self.sp_voice_stop();
+        // p569: a video in Quick Look stops with the launcher
+        self.sp_video_stop();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_ICON);
             let _ = KillTimer(Some(self.hwnd), T_FLASH);

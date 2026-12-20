@@ -843,7 +843,7 @@ fn draw_mixer(p: &mut Painter, win_w: f32, y: f32, glass: &mut Vec<(Rect, f32, f
         let ir = Rect::new(t.x + 13.0 * s, t.cy() - 14.0 * s, 28.0 * s, 28.0 * s);
         match img {
             // (the dock's own picture for the app when it has one, otherwise the launcher's clear glass icon)
-            Some(im) if crate::dock::is_plain_icon(im.id) => clear_app(p, ir, im),
+            Some(im) if crate::dock::clear_look() && crate::dock::is_plain_icon(im.id) => clear_app(p, ir, im),
             Some(im) => p.image(im, ir, 7.0 * s, 1.0),
             None => {
                 p.fill_rounded(ir, 7.0 * s, Color::white(0.14));

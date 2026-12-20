@@ -27,12 +27,12 @@ mod web;
 /// The listening orb (what the pill turns into while the microphone is on), its width and height.
 const ORB: f32 = 74.0;
 /// The "Siri orb size" setting (1 = 74 dips) and how far down the orb sits from the bar (dips).
-static ORB_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3FB3_3333); // 1.4
+static ORB_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F93_3333); // 1.15 (p569)
 static ORB_DY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Settings: how big the Siri orb is (1 = the old size) and how far down it sits (dips; 0 = in the bar's place).
 pub(crate) fn set_orb(size: f32, dy: f32) {
-    let size = if size.is_finite() { size.clamp(0.7, 2.2) } else { 1.4 };
+    let size = if size.is_finite() { size.clamp(0.7, 2.2) } else { 1.15 };
     let dy = if dy.is_finite() { dy.clamp(-60.0, 300.0) } else { 0.0 };
     ORB_K.store(size.to_bits(), std::sync::atomic::Ordering::Relaxed);
     ORB_DY.store(dy.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -685,6 +685,8 @@ fn meta_line(h: &Hit) -> String {
 }
 
 const IMAGES: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico"];
+/// p569: videos Quick Look plays
+const VIDEOS: [&str; 9] = ["mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "mpg", "mpeg"];
 const TEXTS: [&str; 24] = [
     "txt", "md", "log", "json", "toml", "yaml", "yml", "csv", "rs", "py", "js", "ts", "html", "css", "xml", "ini",
     "cfg", "c", "h", "cpp", "bat", "ps1", "tsx", "sh",
@@ -719,6 +721,255 @@ enum LookBody {
     Plain(Option<ImageData>),
     /// Every page of a PDF, as pictures made on a thread of their own while it is open.
     Pdf(Pdf),
+    /// p569: a video, playing
+    Video(Video),
+}
+
+/// p569: what a video's player hands over: its newest picture (width, height, pixels), and whether it failed.
+#[derive(Default)]
+struct VidSlot {
+    frame: Option<(usize, usize, Vec<u32>)>,
+    failed: bool,
+}
+
+/// p569: a video in Quick Look. Windows' own media player plays it, sound and all, round and round; each new picture
+/// is copied (at most 960 x 540) on the player's own thread, and the launcher woken to show it.
+struct Video {
+    slot: Arc<Mutex<VidSlot>>,
+    player: Option<windows::Media::Playback::MediaPlayer>,
+    path: String,
+    hwnd: isize,
+    pic: Option<(usize, usize, Vec<u32>)>,
+    poster: Option<ImageData>,
+    paused: bool,
+    failed: bool,
+}
+
+/// The graphics card's side of the copy: the picture the player draws into, and one the processor can read.
+struct VidDev {
+    size: (usize, usize),
+    ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    stage: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    surface: windows::Graphics::DirectX::Direct3D11::IDirect3DSurface,
+}
+
+// (made and used only under its lock, on the player's thread)
+unsafe impl Send for VidDev {}
+
+impl VidDev {
+    fn new(w: usize, h: usize) -> windows::core::Result<VidDev> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::IDXGISurface;
+        let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )?;
+            let dev: ID3D11Device = dev.ok_or_else(fail)?;
+            let ctx: ID3D11DeviceContext = ctx.ok_or_else(fail)?;
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: w as u32,
+                Height: h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex: ID3D11Texture2D = tex.ok_or_else(fail)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut stage = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut stage))?;
+            let stage: ID3D11Texture2D = stage.ok_or_else(fail)?;
+            let dxgi: IDXGISurface = tex.cast()?;
+            let surface =
+                windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface(&dxgi)?.cast()?;
+            Ok(VidDev { size: (w, h), ctx, tex, stage, surface })
+        }
+    }
+
+    /// The picture the player drew, as the processor sees it.
+    fn read(&self) -> windows::core::Result<Vec<u32>> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
+        let (w, h) = self.size;
+        let mut px = vec![0u32; w * h];
+        unsafe {
+            self.ctx.CopyResource(&self.stage, &self.tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&self.stage, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            for y in 0..h {
+                let row = (m.pData as *const u8).add(y * m.RowPitch as usize) as *const u32;
+                std::ptr::copy_nonoverlapping(row, px.as_mut_ptr().add(y * w), w);
+            }
+            self.ctx.Unmap(&self.stage, 0);
+        }
+        // (a video is solid all over)
+        for v in px.iter_mut() {
+            *v |= 0xFF00_0000;
+        }
+        Ok(px)
+    }
+}
+
+impl Video {
+    fn start(path: &str, hwnd: isize) -> Video {
+        let slot = Arc::new(Mutex::new(VidSlot::default()));
+        let player = Self::play(path, hwnd, slot.clone()).ok();
+        let failed = player.is_none();
+        Video {
+            slot,
+            player,
+            path: path.to_string(),
+            hwnd,
+            pic: None,
+            poster: dragdrop::thumbnail(path, 900),
+            paused: false,
+            failed,
+        }
+    }
+
+    /// Windows' own media player on the file, its pictures handed over as they come.
+    fn play(
+        path: &str,
+        hwnd: isize,
+        slot: Arc<Mutex<VidSlot>>,
+    ) -> windows::core::Result<windows::Media::Playback::MediaPlayer> {
+        use windows::Foundation::{TypedEventHandler, Uri};
+        use windows::Media::Core::MediaSource;
+        use windows::Media::Playback::{MediaPlayer, MediaPlayerFailedEventArgs};
+        // (the file's address: its path with anything unusual written out, so spaces and accents come through)
+        let mut url = String::from("file:///");
+        for b in path.replace('\\', "/").bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+                url.push(b as char);
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        let wake = move || unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)),
+                WM_PDF,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        };
+        let mp = MediaPlayer::new()?;
+        mp.SetIsVideoFrameServerEnabled(true)?;
+        mp.SetIsLoopingEnabled(true)?;
+        let s2 = slot.clone();
+        mp.MediaFailed(&TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(move |_, _| {
+            if let Ok(mut g) = s2.lock() {
+                g.failed = true;
+            }
+            wake();
+            Ok(())
+        }))?;
+        let dev: Mutex<Option<VidDev>> = Mutex::new(None);
+        mp.VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, windows::core::IInspectable>::new(
+            move |sender, _| {
+                let Some(mp) = sender.as_ref() else { return Ok(()) };
+                let ses = mp.PlaybackSession()?;
+                let (nw, nh) = (ses.NaturalVideoWidth()? as f32, ses.NaturalVideoHeight()? as f32);
+                if nw < 2.0 || nh < 2.0 {
+                    return Ok(());
+                }
+                let k = (960.0 / nw).min(540.0 / nh).min(1.0);
+                let (w, h) = (((nw * k) as usize).max(2), ((nh * k) as usize).max(2));
+                let mut d = dev.lock().unwrap_or_else(|p| p.into_inner());
+                if d.as_ref().map_or(true, |d| d.size != (w, h)) {
+                    *d = VidDev::new(w, h).ok();
+                }
+                let Some(d) = d.as_ref() else { return Ok(()) };
+                mp.CopyFrameToVideoSurface(&d.surface)?;
+                let px = d.read()?;
+                // (the launcher is woken only once it took the last picture: never flooded)
+                let fresh = match slot.lock() {
+                    Ok(mut g) => g.frame.replace((w, h, px)).is_none(),
+                    Err(_) => false,
+                };
+                if fresh {
+                    wake();
+                }
+                Ok(())
+            },
+        ))?;
+        mp.SetSource(&MediaSource::CreateFromUri(&Uri::CreateUri(&windows::core::HSTRING::from(url.as_str()))?)?)?;
+        mp.Play()?;
+        Ok(mp)
+    }
+
+    /// Takes the newest picture the player made.
+    fn sync(&mut self) {
+        let Ok(mut g) = self.slot.lock() else { return };
+        if let Some(f) = g.frame.take() {
+            self.pic = Some(f);
+        }
+        if g.failed {
+            self.failed = true;
+        }
+    }
+
+    /// Pauses it, or plays it again (with a new player when the launcher let the last one go).
+    fn toggle(&mut self) {
+        if self.failed {
+            return;
+        }
+        match self.player.as_ref() {
+            Some(p) => {
+                self.paused = !self.paused;
+                let _ = if self.paused { p.Pause() } else { p.Play() };
+            }
+            None => {
+                self.player = Self::play(&self.path, self.hwnd, self.slot.clone()).ok();
+                self.paused = false;
+                self.failed = self.player.is_none();
+            }
+        }
+    }
+
+    /// Stops it and lets its player go (no sound is left behind).
+    fn stop(&mut self) {
+        if let Some(p) = self.player.take() {
+            let _ = p.Pause();
+            let _ = p.Close();
+        }
+        self.paused = true;
+    }
+
+    /// Where it is and how long it is (seconds).
+    fn times(&self) -> (f32, f32) {
+        let Some(s) = self.player.as_ref().and_then(|p| p.PlaybackSession().ok()) else { return (0.0, 0.0) };
+        let t =
+            |r: windows::core::Result<windows::Foundation::TimeSpan>| r.map(|t| t.Duration as f32 / 1e7).unwrap_or(0.0);
+        (t(s.Position()), t(s.NaturalDuration()))
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// What the PDF thread hands over.
@@ -871,6 +1122,9 @@ struct Look {
     max_scroll: f32,
     yaw: f32,
     pitch: f32,
+    /// p569: what a model is like (its size, volume and area), and how near it is
+    facts: String,
+    zoom: f32,
 }
 
 fn size_text(n: u64) -> String {
@@ -944,12 +1198,113 @@ fn parse_stl(b: &[u8]) -> Option<Vec<[f32; 3]>> {
     Some(v)
 }
 
+/// p569: what an STL model is like, from every triangle (STL files are in millimetres): its size, volume and surface
+/// area, and whether it is watertight (every edge shared by exactly two triangles, so it prints as it is; looked at for
+/// models up to 200,000 triangles). Gives the line under the model and the line under its name.
+fn stl_facts(b: &[u8]) -> Option<(String, String)> {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    let (mut area, mut vol, mut n) = (0.0f64, 0.0f64, 0usize);
+    let mut edges: Option<HashMap<([u32; 3], [u32; 3]), u32>> = Some(HashMap::new());
+    let mut add = |t: [[f32; 3]; 3]| {
+        let p = t.map(|q| q.map(|x| x as f64));
+        for q in &p {
+            for i in 0..3 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+        let w = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+        let c = cross(u, w);
+        area += 0.5 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let d = cross(p[1], p[2]);
+        vol += (p[0][0] * d[0] + p[0][1] * d[1] + p[0][2] * d[2]) / 6.0;
+        n += 1;
+        if n > 200_000 {
+            edges = None;
+        } else if let Some(e) = edges.as_mut() {
+            let k = t.map(|q| q.map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let key = if k[a] < k[b] { (k[a], k[b]) } else { (k[b], k[a]) };
+                *e.entry(key).or_insert(0) += 1;
+            }
+        }
+    };
+    let f32_at = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let binary = b.len() >= 84 && {
+        let c = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
+        c > 0 && 84 + c * 50 == b.len()
+    };
+    if binary {
+        for t in 0..(b.len() - 84) / 50 {
+            let o = 84 + t * 50 + 12;
+            let q = |k: usize| [f32_at(o + k * 12), f32_at(o + k * 12 + 4), f32_at(o + k * 12 + 8)];
+            add([q(0), q(1), q(2)]);
+        }
+    } else {
+        let text = String::from_utf8_lossy(b);
+        let mut cur: Vec<[f32; 3]> = Vec::with_capacity(3);
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("vertex") {
+                let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if v.len() == 3 {
+                    cur.push([v[0], v[1], v[2]]);
+                    if cur.len() == 3 {
+                        add([cur[0], cur[1], cur[2]]);
+                        cur.clear();
+                    }
+                }
+            }
+        }
+    }
+    if n == 0 || !(lo[0].is_finite() && hi[0].is_finite()) {
+        return None;
+    }
+    let num = |x: f64| {
+        if x >= 100.0 {
+            format!("{x:.0}")
+        } else if x >= 1.0 {
+            format!("{x:.1}")
+        } else {
+            format!("{x:.2}")
+        }
+    };
+    let mut facts = format!(
+        "{} \u{00D7} {} \u{00D7} {} mm  \u{00B7}  {} cm\u{00B3}  \u{00B7}  {} cm\u{00B2}",
+        num(hi[0] - lo[0]),
+        num(hi[1] - lo[1]),
+        num(hi[2] - lo[2]),
+        num(vol.abs() / 1000.0),
+        num(area / 100.0)
+    );
+    match edges.map(|e| e.values().all(|&c| c == 2)) {
+        Some(true) => facts.push_str("  \u{00B7}  watertight"),
+        Some(false) => facts.push_str("  \u{00B7}  not watertight"),
+        None => {}
+    }
+    // (the count with its thousands marked)
+    let digits = n.to_string();
+    let mut count = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            count.push(',');
+        }
+        count.push(ch);
+    }
+    Some((facts, format!("3D model \u{00B7} {count} triangles")))
+}
+
 /// Read what Quick Look should show for a result.
 fn build_look(h: &Hit, hwnd: isize) -> Look {
     let path = h.path.as_str();
     let ext = ext_of(path);
     let meta = std::fs::metadata(path).ok();
     let mut sub = String::from(h.kind.label());
+    let mut facts = String::new();
     let body = if h.kind == Kind::Folder {
         let mut items: Vec<(bool, String)> = std::fs::read_dir(path)
             .map(|d| {
@@ -987,11 +1342,24 @@ fn build_look(h: &Hit, hwnd: isize) -> Look {
         let (path2, slot2) = (path.to_string(), slot.clone());
         let _ = std::thread::Builder::new().name("launcher-pdf".into()).spawn(move || pdf_render(path2, slot2, hwnd));
         LookBody::Pdf(Pdf { slot, pages: Vec::new(), total: 0, failed: false, bytes, sized: false })
+    } else if h.kind == Kind::File && VIDEOS.contains(&ext.as_str()) {
+        // p569: a video plays
+        if let Some(m) = &meta {
+            sub = format!("{} video \u{00B7} {}", ext.to_uppercase(), size_text(m.len()));
+        }
+        LookBody::Video(Video::start(path, hwnd))
     } else if h.kind == Kind::File && ext == "stl" {
         let bytes = std::fs::read(path).ok().filter(|b| b.len() < 60_000_000);
+        // p569: what the model is like, from every triangle (not only the ones drawn)
+        if let Some((f, s)) = bytes.as_deref().and_then(stl_facts) {
+            facts = f;
+            sub = s;
+        }
         match bytes.as_deref().and_then(parse_stl) {
             Some(v) => {
-                sub = format!("3D model \u{00B7} {} triangles", v.len() / 3);
+                if facts.is_empty() {
+                    sub = format!("3D model \u{00B7} {} triangles", v.len() / 3);
+                }
                 LookBody::Model(v)
             }
             None => LookBody::Plain(dragdrop::thumbnail(path, 256)),
@@ -1002,7 +1370,7 @@ fn build_look(h: &Hit, hwnd: isize) -> Look {
         }
         LookBody::Plain(dragdrop::thumbnail(path, 256))
     };
-    Look { name: h.name.clone(), sub, body, scroll: 0.0, max_scroll: 0.0, yaw: 0.6, pitch: 0.35 }
+    Look { name: h.name.clone(), sub, body, scroll: 0.0, max_scroll: 0.0, yaw: 0.6, pitch: 0.35, facts, zoom: 1.0 }
 }
 
 /// The speech recognizer that ships with Windows, run through PowerShell: it prints what it hears as it
@@ -2359,6 +2727,114 @@ unsafe fn jpeg_write(w: u32, h: u32, bgr: &[u8], out: &std::path::Path) -> windo
     Ok(())
 }
 
+/// p569: whether a question is about the screen: it says so (my screen, look at this, what am I looking at), or it
+/// points at something it does not name (this dish, these shoes, that error, what does it say here). Time words (this
+/// week, this morning) and text the question brings itself ("translate this: ...") do not point anywhere.
+fn screen_words(q: &str) -> (bool, bool) {
+    let mut l = q.to_lowercase().replace('\u{2019}', "'");
+    for c in ['?', '!', '.', ',', ';', '"', '\u{201C}', '\u{201D}', '(', ')'] {
+        l = l.replace(c, " ");
+    }
+    let l = format!(" {} ", l.split_whitespace().collect::<Vec<_>>().join(" "));
+    const SAYS: [&str; 30] = [
+        " my screen",
+        " the screen",
+        " on screen ",
+        " onscreen",
+        " on-screen",
+        " screenshot",
+        " screen shot",
+        " my display",
+        " my monitor",
+        " what am i looking at",
+        " what i'm looking at",
+        " what im looking at",
+        " look at this",
+        " look at that",
+        " look at it ",
+        " see this ",
+        " see that ",
+        " what's this ",
+        " whats this ",
+        " what is this ",
+        " what's that ",
+        " whats that ",
+        " what is that ",
+        " in front of me",
+        " i'm looking at",
+        " im looking at",
+        " i am looking at",
+        " i'm watching",
+        " i'm reading",
+        " i am reading",
+    ];
+    let says = SAYS.iter().any(|s| l.contains(s));
+    // (the text is in the question itself: after a colon, on lines of its own, or a long paste)
+    let brings = q.contains('\n')
+        || q.split_once(':').is_some_and(|(_, b)| b.split_whitespace().count() >= 3)
+        || q.split_whitespace().count() > 60;
+    const TIME: [&str; 20] = [
+        "week",
+        "weekend",
+        "year",
+        "month",
+        "morning",
+        "afternoon",
+        "evening",
+        "time",
+        "summer",
+        "winter",
+        "spring",
+        "fall",
+        "autumn",
+        "season",
+        "semester",
+        "term",
+        "quarter",
+        "day",
+        "tonight",
+        "moment",
+    ];
+    const THINGS: [&str; 24] = [
+        "page", "site", "website", "picture", "image", "photo", "video", "error", "code", "message", "email", "post",
+        "article", "recipe", "dish", "product", "chart", "graph", "table", "word", "app", "window", "tab", "one",
+    ];
+    let words: Vec<&str> = l.split_whitespace().collect();
+    let mut points = false;
+    for (i, w) in words.iter().enumerate() {
+        let next = words.get(i + 1).copied().unwrap_or("");
+        points |= match *w {
+            "this" | "these" => !TIME.contains(&next.trim_end_matches("'s")),
+            // ("that" is mostly a joining word: only at the end, or before a thing on the screen)
+            "that" | "those" => next.is_empty() || THINGS.contains(&next),
+            // ("what does it say here", "what's wrong here")
+            "here" => next.is_empty(),
+            _ => false,
+        };
+    }
+    (says, points && !brings)
+}
+
+/// p569: the screen's picture for a question about it: the one taken as the launcher opened, or (none in the last three
+/// minutes, as when asking from Siri's window) one taken now of the screen the pointer is on.
+fn screen_now() -> Option<Att> {
+    if let Some(a) = screen_att() {
+        return Some(a);
+    }
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+    }
+    screen_snap(pt.x, pt.y);
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Some(a) = screen_att() {
+            return Some(a);
+        }
+    }
+    None
+}
+
 /// The screen button in the bar (pressed: the screen's picture goes with the next question for sure), and where it was
 /// last drawn.
 static SCREEN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2998,11 +3474,13 @@ if media.iter().any(|a| !a.mime.starts_with("image/")) && provs.iter().all(|p| p
         // (the screen button: the picture goes with this question for sure; without it Siri looks by itself, with the
         // look_at_screen tool, only when the question is about the screen)
         let forced = SCREEN_ONCE.swap(false, Relaxed);
-        SCREEN_TOOL.with(|t| t.set(cfg.see_screen && !user_atts && !forced));
-        let screen_on = forced
-            && !user_atts
-            && web::mode() != web::Mode::Browser
-            && match screen_att() {
+        // p569: Siri knows by itself when a question is about the screen ("tell me the recipe of this dish", "what does
+        // this error mean", "look at my screen"): the picture goes with it, without the button
+        let (asks_screen, points) = screen_words(&question);
+        let want = (forced || (cfg.see_screen && (asks_screen || points))) && !user_atts && web::mode() != web::Mode::Browser;
+        SCREEN_TOOL.with(|t| t.set(cfg.see_screen && !user_atts && !want));
+        let screen_on = want
+            && match screen_now() {
                 Some(a) => {
                     media.push(a);
                     true
@@ -3011,9 +3489,22 @@ if media.iter().any(|a| !a.mime.starts_with("image/")) && provs.iter().all(|p| p
             };
         let system = if screen_on {
             format!(
-                "{system} A small picture of the user's screen, taken just before they asked, is attached. Use it when \
-                 the question is about what is on the screen or what they are working on; otherwise ignore it and do \
-                 not mention it."
+                "{system} A picture of the user's screen, taken just before they asked, is attached, and you can see \
+                 it. When they say this, these, that or here, or ask about something without naming it, they mean what \
+                 is on the screen: answer from the picture (read the page, the recipe, the error, the product or the \
+                 code shown). Never say that you cannot see the screen. If the question has nothing to do with the \
+                 screen, ignore the picture and do not mention it."
+            )
+        } else if want {
+            format!(
+                "{system} The question may be about the user's screen, but its picture could not be taken this time. If \
+                 the answer needs it, say so in one short sentence and ask them to try again."
+            )
+        } else if asks_screen && !cfg.see_screen && !user_atts {
+            format!(
+                "{system} The user asked about their screen, but Let Siri see your screen is switched off, so no \
+                 picture of it came with the question. Say so kindly in one short sentence, and that they can switch \
+                 it on in Settings, on the Gemini page."
             )
         } else {
             system
@@ -3179,6 +3670,8 @@ enum KG {
     Pencil,
     Expand,
     Close,
+    /// p569: a picture (Change Icon)
+    Picture,
 }
 
 /// The white light on the rim of the glass (the same as on the widgets and the Control Center buttons).
@@ -3354,11 +3847,41 @@ fn kglyph(p: &mut Painter, g: KG, cx: f32, cy: f32, u: f32, ink: Color, bg: Colo
             q.l(p, -0.85, 0.85, -0.85, 0.1);
             q.l(p, -0.85, 0.85, -0.15, 0.15);
         }
+        KG::Picture => {
+            q.boxr(p, -0.85, -0.7, 1.7, 1.4, 0.3);
+            q.ring(p, 0.34, -0.24, 0.16);
+            q.l(p, -0.62, 0.45, -0.18, 0.0);
+            q.l(p, -0.18, 0.0, 0.16, 0.3);
+            q.l(p, 0.08, 0.22, 0.32, 0.04);
+            q.l(p, 0.32, 0.04, 0.62, 0.45);
+        }
         KG::Close => {
             q.l(p, -0.6, -0.6, 0.6, 0.6);
             q.l(p, -0.6, 0.6, 0.6, -0.6);
         }
     }
+}
+
+thread_local! {
+    /// p569: whether the app in the beads has a picture chosen for it (its path, the icons' count then, the answer),
+    /// so the files are looked at once, not every frame.
+    static OWN_ICON: std::cell::RefCell<Option<(String, u32, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// p569: a picture was chosen for this app (so the beads offer Default Icon).
+fn own_icon(h: &Hit) -> bool {
+    let g = crate::dock::icon_gen();
+    OWN_ICON.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((p, v, o)) = c.as_ref() {
+            if *p == h.path && *v == g {
+                return *o;
+            }
+        }
+        let o = crate::dock::has_own_icon(&h.path, &h.name);
+        *c = Some((h.path.clone(), g, o));
+        o
+    })
 }
 
 /// The glyph of an action.
@@ -3392,6 +3915,9 @@ enum KWhat {
     Edit,
     Window,
     Close,
+    /// p569: choose an app's picture, or go back to its own
+    Icon,
+    IconBack,
 }
 
 /// One bead: its words, its picture and what it does.
@@ -3720,8 +4246,20 @@ impl Spot {
         match self.phase {
             // listening: the pill folds into a small orb in the same place
             Phase::Find if self.voice.is_some() => {
+                // p569: as in the video: the bar keeps its shape for two frames while a ribbon of light runs across
+                // it, snaps into a capsule half as wide and a little taller (its top edge staying put), holds there
+                // for two frames, then rounds into the ball, which hangs from where the bar's top edge was
+                if self.mk < 0.5 {
+                    return (top_y(), pw(), PH + q_extra());
+                }
                 let d = orb_d();
-                ((top_y() + (PH - d) * 0.5 + orb_dy()).max(2.0), d, d)
+                if mini() {
+                    return ((top_y() + (PH - d) * 0.5 + orb_dy()).max(2.0), d, d);
+                }
+                if self.mk < 0.9 {
+                    return (top_y(), (pw() * 0.49).max(d * 1.6), PH * 1.15);
+                }
+                ((top_y() + 4.0 + orb_dy()).max(2.0), d, d)
             }
             Phase::Find => (top_y(), pw(), PH + q_extra()),
             // thinking (p555, the video): for 0.1 s the bar stays as it is while a dot swells on it, then it snaps
@@ -4492,20 +5030,79 @@ thread_local! {
     static ORB_PX: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// p569: the ribbon of prism light that runs across the bar as it turns into the orb (from the macOS 27 video): a soft
+/// bright white line over the middle two thirds of the shape, warm just above it and blue just below, in a slow wave
+/// that is still at its ends and squeezes up as the shape draws in. Drawn in a few layers, widest and faintest first;
+/// only for the moment of the change.
+fn morph_ribbon(p: &mut Painter, r: Rect, t: f32) {
+    let (x0, x1) = (r.cx() - r.w * 0.325, r.cx() + r.w * 0.325);
+    let w = x1 - x0;
+    if w < 8.0 || r.h < 8.0 {
+        return;
+    }
+    let pi = std::f32::consts::PI;
+    let (cy, amp, ph) = (r.cy(), r.h * 0.085, t * 2.2);
+    const N: usize = 28;
+    // (from the middle, half the thickness, colour, strength), all as shares of the bar's height
+    const LAYERS: [(f32, f32, [f32; 3], f32); 8] = [
+        (0.0, 0.16, [1.0, 1.0, 1.0], 0.05),
+        (0.0, 0.08, [1.0, 0.97, 0.94], 0.11),
+        (-0.018, 0.024, [1.0, 0.55, 0.18], 0.75),
+        (-0.012, 0.014, [1.0, 0.82, 0.40], 0.55),
+        (0.018, 0.024, [0.25, 0.60, 1.0], 0.75),
+        (0.012, 0.014, [0.40, 0.86, 1.0], 0.55),
+        (0.0, 0.015, [1.0, 1.0, 1.0], 0.85),
+        (0.0, 0.007, [1.0, 1.0, 1.0], 1.0),
+    ];
+    for (off, th, c, k) in LAYERS {
+        let at = |i: usize| {
+            let u = i as f32 / N as f32;
+            let env = (pi * u).sin().max(0.0);
+            let y = cy + (off * r.h + amp * (2.0 * pi * 1.25 * u + ph).sin()) * env;
+            (x0 + w * u, y, th * r.h * env.sqrt())
+        };
+        let Some(g) = p.path(|b| {
+            for i in 0..=N {
+                let (x, y, h) = at(i);
+                if i == 0 {
+                    b.move_to(x, y - h);
+                } else {
+                    b.line_to(x, y - h);
+                }
+            }
+            for i in (0..=N).rev() {
+                let (x, y, h) = at(i);
+                b.line_to(x, y + h);
+            }
+            b.close();
+        }) else {
+            continue;
+        };
+        let col = |f: f32| Color::rgba(c[0], c[1], c[2], k * f);
+        p.fill_geometry_hgrad(
+            &g,
+            x0,
+            x1,
+            &[(0.0, col(0.0)), (0.2, col(0.7)), (0.5, col(1.0)), (0.8, col(0.7)), (1.0, col(0.0))],
+        );
+    }
+}
+
 /// The listening orb (the macOS 27 video): a ball of glass, dark over the top and clear below, with a soft ribbon of
 /// prism light across its middle. With the microphone's loudness (`heard`, 0 silence to 2.2 loud) it moves with the
 /// voice: louder rises and rolls more, softer settles to a thin line; it jumps up at once and settles a little slower.
 /// Without it (`live`: starting, writing the words down) it moves gently on its own. The live glass under it (in
 /// `glasscap`) shows what is behind it through the clear part.
-fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32, heard: Option<f32>) {
+/// p569: `light` is how far the ball's own light has come in (it comes in as the shape turns round; until then the
+/// ribbon runs across it), and while the shape is still a capsule the ball's glass is drawn out to fill it.
+fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: Option<f32>) {
     let base = p.alpha;
     let (cx, cy) = (c.cx(), c.cy());
     let rad = c.w.min(c.h) * 0.5 - 0.5;
     if rad < 2.0 {
         return;
     }
-    // (the picture reaches past the ball, for its shadow)
-    let body = Rect::centered(cx, cy, rad * 2.0 * ORB_EXT, rad * 2.0 * ORB_EXT);
+
     let [lvl, ph, exc] = ORB_MOTION.with(|m| {
         let [mut lvl, mut ph, mut prev, mut exc, _, last] = m.get();
         let dt = if last < 0.0 { 0.0 } else { (t - last).clamp(0.0, 0.1) };
@@ -4526,8 +5123,10 @@ fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32, heard: Option<f32>) 
         };
         lvl += (target - lvl) * (1.0 - (-dt * rate).exp());
         exc += (lively - exc) * (1.0 - (-dt * 4.0).exp());
-        // the louder, the faster the light rolls
-        ph += dt * (1.1 + 1.6 * lvl.min(2.2) + 2.0 * exc);
+        // the louder, the faster the light rolls (p569: as in the video, quiet the line sloshes about every 1.7 s,
+        // talking about every second)
+        let lv = lvl.min(2.2) / 1.6;
+        ph += dt * (2.9 + 1.9 * lv.min(1.0) + 1.5 * ((lv - 1.0) / 0.375).clamp(0.0, 1.0) + exc);
         if ph > 2000.0 {
             // a whole number of turns for every wave, so nothing jumps
             ph -= 200.0 * std::f32::consts::PI;
@@ -4535,17 +5134,38 @@ fn orb(p: &mut Painter, c: Rect, k: f32, t: f32, live: f32, heard: Option<f32>) 
         m.set([lvl, ph, prev, exc, live, t]);
         [lvl, ph, exc]
     });
-    // the light comes in once the disc has formed
-    let s = ((k - 0.55) / 0.45).clamp(0.0, 1.0);
-    let s = s * s * (3.0 - 2.0 * s);
-    let n = ((rad * 2.0 * ORB_EXT * p.scale.max(0.5)).ceil() as usize).clamp(8, ORB_MAX);
+    // the light comes in as the shape turns round (p569: as in the video, the ribbon runs across it until then)
+    let s = light.clamp(0.0, 1.0);
+    // (an even size, so it splits into two halves; the picture reaches past the ball, for its shadow)
+    let n = ((rad * 2.0 * ORB_EXT * p.scale.max(0.5)).ceil() as usize).clamp(8, ORB_MAX) & !1;
+    let e = rad * ORB_EXT;
     p.alpha = base * k;
     ORB_PX.with(|cell| {
         let mut px = cell.borrow_mut();
         px.clear();
         px.resize(n * n, 0);
         orb_pixels(&mut px, n, lvl, ph, exc, s);
-        p.draw_pixels(body, n, n, &px, 1.0);
+        // (the pieces meet on whole device pixels, so no seam shows between them)
+        let sc = p.scale.max(0.5);
+        let (l, r) = (((c.x + c.h * 0.5) * sc).round() / sc, ((c.right() - c.h * 0.5) * sc).round() / sc);
+        if r - l < 1.0 {
+            p.draw_pixels(Rect::centered(cx, cy, e * 2.0, e * 2.0), n, n, &px, 1.0);
+            return;
+        }
+        // p569: still a capsule (on its way from the bar, as in the video): the ball's left half on its left end, its
+        // right half on its right end, and its middle drawn out between them
+        let h2 = n / 2;
+        let mut part = vec![0u32; h2 * n];
+        for (y, row) in part.chunks_mut(h2).enumerate() {
+            row.copy_from_slice(&px[y * n..y * n + h2]);
+        }
+        p.draw_pixels(Rect::new(l - e, cy - e, e, e * 2.0), h2, n, &part, 1.0);
+        for (y, row) in part.chunks_mut(h2).enumerate() {
+            row.copy_from_slice(&px[y * n + h2..(y + 1) * n]);
+        }
+        p.draw_pixels(Rect::new(r, cy - e, e, e * 2.0), h2, n, &part, 1.0);
+        let mid: Vec<u32> = (0..n).flat_map(|y| [px[y * n + h2 - 1], px[y * n + h2]]).collect();
+        p.draw_pixels(Rect::new(l, cy - e, r - l, e * 2.0), 2, n, &mid, 1.0);
     });
     p.alpha = base;
 }
@@ -4555,14 +5175,17 @@ const ORB_MAX: usize = 176;
 /// The picture reaches this far past the ball (1 = its edge), for the soft shadow under it.
 const ORB_EXT: f32 = 1.24;
 
-/// Paints the orb into `px` (premultiplied BGRA, `n` x `n`, the ball in the middle `1 / ORB_EXT` of it), measured
-/// from the macOS 27 video. The ball is glass: dark and glossy over the top (a little of what is behind still shows,
-/// its round edge catches the light), milky and clear below (lighter than what is behind it, a bright ring of bent
-/// light inside its lower edge, then a darker edge and a fine bright rim). Across its middle runs a soft ribbon of
-/// white light seen through a prism; the ribbon twists as it moves, so its colours swap sides (orange over blue,
-/// then blue over orange) and meet in white where it turns. Its glow rises into the dark glass above it (warm when
-/// quiet, cooler when talking) and shines down into the clear part. Louder, the ribbon rises into an arch, grows,
-/// rolls, a second ribbon crosses it, and at the loudest the light floods up over the top of the ball.
+/// Paints the orb into `px` (premultiplied BGRA, `n` x `n`, the ball in the middle `1 / ORB_EXT` of it).
+/// p569: measured frame by frame from the macOS 27 video (two clips, 30 frames a second). The ball is glass holding two
+/// dark lobes, one over the top and one in the bottom; where they meet, a touch under the middle, runs the light.
+/// Quiet, the lobes touch and the light is a thin line from rim to rim, brightest in the middle, seen through a prism:
+/// warm on one side and cool on the other, the order swapping about every two seconds, with a warm glow on the warm
+/// side and a cool one on the other. The line sloshes: it bends down into a smile and up into a hump about every
+/// 1.7 s, with a slow tilt. Talking, the lobes draw a little apart (most in the middle) and the band between them
+/// keeps its height while it sloshes about every second, its heart white. Loud, it opens wide: the top lobe's bump
+/// and the bottom one's dip grow, each by its own amount, the bump runs quickly from side to side, the lobes' ends
+/// round off at the rim where a milky band shows between them, and the band's edges fringe in colour (the warm side's
+/// red reaching furthest out). The rim brightens with the voice.
 /// `level`: 0 silence, 1 soft talking, 1.6 normal talking, up to 2.2 loud; `ph` the waves' phase; `exc` how lively
 /// the voice is; `s` how far the light has come in.
 fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
@@ -4585,70 +5208,93 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
         let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
+    // a smooth minimum: where two edges meet, the corner rounds off over `k`
+    let smin = |a: f32, b: f32, k: f32| {
+        let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
+        b + (a - b) * h - k * h * (1.0 - h)
+    };
     // 0 silence, 1 normal talking, up to 1.375 loud
     let lv = (level / 1.6).clamp(0.0, 1.375);
     let q = lv.min(1.0);
     let over = ((lv - 1.0) / 0.375).clamp(0.0, 1.0);
     let exc = exc.clamp(0.0, 1.0);
-    // where the dark glass ends (a touch under the middle), and the ribbon's size and motion
+    // how far the lobes have drawn apart (0 quiet, 1 talking)
+    let open = ss(0.12, 1.15, lv);
+    let g = |x: f32| (-x * x).exp();
+    // where they meet: a slow slosh (the line bends down into a smile, then up into a hump, about every 1.7 s when
+    // quiet and every second when talking, a little less when loud), a gentle tilt, a touch under the middle
+    let bend = (0.15 + 0.10 * open - 0.15 * over) * (1.15 * ph + 0.3).sin();
+    let tilt = (0.06 - 0.03 * open) * (0.67 * ph + 1.9).sin();
+    let uc = 0.12 * (0.41 * ph + 0.8).sin();
     let hz = 0.02;
-    // p557: the light reaches the ball's edges (it used to stop about halfway)
-    let ext = 1.10 + 0.08 * over;
-    let rise = 0.06 + 0.26 * q + 0.30 * over;
-    let thick = 0.040 + 0.025 * q + 0.10 * over;
-    let dl = 0.075 + 0.035 * q + 0.12 * over;
-    let wav = 0.30 + 0.25 * q + 0.30 * exc * q + 0.10 * over;
-    let second = ss(0.70, 1.15, lv) * (0.40 - 0.25 * over);
+    // talking: the top lobe's bump and the bottom one's dip, each its own size; loud, both grow and the bump runs
+    // quickly from side to side
+    let amp = 0.09 * open + 0.17 * over;
+    let at = amp * (0.70 + 0.30 * (1.37 * ph + 0.4).sin()) * (0.85 + 0.3 * exc);
+    let ab = amp * (0.70 + 0.30 * (1.13 * ph + 2.0).sin());
+    let ct = 0.05 + (0.06 + 0.28 * over) * (1.21 * ph + 0.4).sin();
+    let cb = (0.06 + 0.22 * over) * (0.97 * ph + 2.6).sin();
+    // the band's half height where it meets the rim, and its edges' softness
+    let gs = 0.008 + 0.030 * open + 0.065 * over;
+    let soft = 0.020 + 0.008 * open;
+    // the colours' order across the line (warm over cool, then cool over warm, about every 2 s when quiet; nearly
+    // the same all along it), and where the light gathers along it
+    let twist = |u: f32, k: f32| (0.30 * PI * u + 0.85 * ph + k).cos();
+    let warm_top = 0.5 - 0.5 * twist(0.0, 0.6);
+    let rc = 0.5 * (ct - 0.05);
+    let rw = 0.45 + 0.05 * open;
+    let thick = 0.044 + 0.014 * open;
+    let dl = 0.085 + 0.020 * open;
     let un = |i: usize| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0) * ORB_EXT;
-    // per column: each ribbon's middle, half thickness, twist (how far its colours sit apart, with their side) and
-    // strength
-    let mut cols = [[0f32; 8]; ORB_MAX];
+    // per column: the top and bottom edges, the two ribbons (middle, half thickness, twist) and their strength
+    let mut cols = [[0f32; 10]; ORB_MAX];
     for (x, cl) in cols.iter_mut().enumerate().take(n) {
         let u = un(x);
-        let a = u / ext;
-        let env = (1.0 - a * a).max(0.0).sqrt();
+        let env = (1.0 - u * u).max(0.0).sqrt();
         if env <= 0.0 {
             continue;
         }
-        let ang = PI * u;
-        // the main ribbon: an arch that rolls and tips
-        let w1 = 0.55
-            + wav
-                * (0.45 * (1.15 * ang + 0.9 * ph).sin()
-                    + 0.25 * (1.0 - 0.6 * over) * (2.0 * ang - 1.3 * ph + 1.0).sin())
-            + 0.15 * (0.7 * ph + 0.4 * u).sin();
-        let c1 = hz - rise * env.powf(1.2) * w1;
-        let th1 = thick * env.powf(0.8) * (0.85 + 0.15 * (1.7 * ang - 0.8 * ph).sin());
-        // it twists: its colours swap sides along it and as it moves
-        let tw1 = (1.1 * ang + 0.55 * ph + 0.6).cos();
-        // the second ribbon (louder), the other way round
-        let w2 = 0.35 + wav * (0.55 * (1.4 * ang - 1.1 * ph + 2.0).sin() + 0.3 * (2.4 * ang + 0.7 * ph).sin());
-        let c2 = hz - rise * 0.9 * env.powf(1.2) * w2;
-        let th2 = thick * 0.8 * env.powf(0.8);
-        let tw2 = (1.3 * ang - 0.6 * ph + 2.2).cos();
-        let g = env.powf(0.7) * s;
-        *cl = [c1, th1, tw1 * dl, g, c2, th2, tw2 * dl, g * second];
+        let taper = ss(0.0, 0.55, env);
+        let c = hz + bend * (0.30 + 0.70 * g((u - uc) / 0.42)) + tilt * (0.5 * PI * u).sin();
+        let top = c - gs * env.sqrt() - at * g((u - ct) / 0.43) * taper;
+        let bot = (c + gs * env.sqrt() + ab * g((u - cb) / 0.36) * taper).max(top + 0.004);
+        // the ribbons ride the band's edges (one line where it is shut)
+        let mid1 = top + (bot - top) * 0.16;
+        let mid2 = top + (bot - top) * 0.84;
+        let th = thick * env.powf(0.6);
+        let gl = (g((u - rc) / rw) * 0.88 + 0.12 * env) * s;
+        let gl_side = gl * (1.0 - 0.65 * open * (1.0 - g((u - rc) / 0.40)));
+        *cl = [
+            top,
+            bot,
+            mid1,
+            th,
+            twist(u, 0.6) * dl,
+            gl_side,
+            mid2,
+            twist(u, 2.4) * dl,
+            gl_side * open,
+            0.5 - 0.5 * twist(u, 0.6),
+        ];
     }
-    // (the dark glass ends at the horizon, or lower where the ribbon dips under it)
-    // the ribbons' light at a point (column `x`, height `v`): soft bands of colour round the middle
+    // the ribbons' light at a point (column `x`, height `v`): soft bands of colour round each middle, in a soft bloom
     let light = |x: usize, v: f32| -> [f32; 3] {
         let cw = cols[x.min(n - 1)];
         let mut l = [0f32; 3];
-        for r in 0..2 {
-            let (c, th, off, g) = (cw[r * 4], cw[r * 4 + 1], cw[r * 4 + 2], cw[r * 4 + 3]);
+        for (c, off, g) in [(cw[2], cw[4], cw[5]), (cw[6], cw[7], cw[8])] {
+            let th = cw[3];
             if g <= 0.001 || (v - c).abs() > th * 2.6 + off.abs() + 0.20 {
                 continue;
             }
-            // a soft white bloom round it
-            let zb = (v - c) / (th + 0.07);
-            let bl = (0.22 - 0.10 * over) * g * (-zb * zb).exp();
-            l[0] += bl;
-            l[1] += bl;
-            l[2] += bl;
+            let zb = (v - c) / (th + 0.08);
+            let bl = 0.13 * g * (-zb * zb).exp();
+            for lc in l.iter_mut() {
+                *lc += bl;
+            }
             for (i, col) in SPEC.iter().enumerate() {
                 let f = i as f32 / (BANDS as f32 - 1.0) * 2.0 - 1.0;
                 let z = (v - c - off * f) / (th + 0.02);
-                let k = (-z * z * 1.25).exp() * (1.85 - 0.85 * over) * g;
+                let k = (-z * z * 1.25).exp() * 1.30 * g;
                 l[0] += col[0] * k;
                 l[1] += col[1] * k;
                 l[2] += col[2] * k;
@@ -4658,13 +5304,17 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
     };
     let col_of = |u: f32| (((u / ORB_EXT + 1.0) * 0.5 * n as f32) as usize).min(n - 1);
     let edge_px = n as f32 * 0.5 / ORB_EXT;
-    // the glow round the light: up into the dark glass (warm quiet, cool talking) and down into the clear part
-    let glow_up = (0.30 + 0.22 * q - 0.12 * over) * s;
-    let glow_dn = (0.07 + 0.03 * q) * s;
-    let cool = q;
-    // loudest: the light floods over the top of the ball
-    let flood = over * s;
-    let rim_bend = (0.35 + 0.35 * q + 0.3 * over) * s;
+    let rim_bend = (0.35 + 0.30 * q + 0.25 * over) * s;
+    // the glow: warm up into the dark lobe over the light, cool down into the glass under it
+    let round_k = 0.20 + 0.14 * over;
+    // the band's colours fringe its edges: the warm side's red reaches furthest out, then green, blue least
+    let disp = 0.035 * open + 0.055 * over;
+    let glow_up = (0.18 + 0.22 * warm_top - 0.08 * open - 0.06 * over) * s;
+    let glow_dn = (0.17 + 0.20 * (1.0 - warm_top) + 0.12 * open) * s;
+    let warm = [1.0, 0.74, 0.48];
+    let cool = [0.72, 0.86, 1.0];
+    let col_up: [f32; 3] = std::array::from_fn(|c| cool[c] + (warm[c] - cool[c]) * warm_top);
+    let col_dn: [f32; 3] = std::array::from_fn(|c| warm[c] + (cool[c] - warm[c]) * warm_top);
     for y in 0..n {
         let v = un(y);
         let line = &mut px[y * n..(y + 1) * n];
@@ -4679,28 +5329,37 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
                 *out = ((shadow.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 24;
                 continue;
             }
-            let [c1, th1, ..] = cols[x];
-            let bound = hz.max(c1 + th1 * 0.8);
-            let above = 1.0 - ss(bound - 0.07, bound + 0.07, v);
+            let cw = cols[x];
+            let (top, bot) = (cw[0], cw[1]);
+            // the two lobes, their corners rounded where they meet the rim (the light wraps round them there)
+            let inner = 0.985 - d;
+            let lobe = |e: f32| ss(-soft, soft, smin(e, inner, round_k));
+            let lobe_t = lobe(top - v);
+            let lobe_b = lobe(v - bot);
             // -- the glass ----------------------------------------------------------------------------------
-            // over the top: dark, a little bluish when talking, its round edge brighter (most at the left)
+            // the top lobe: dark, its round edge a little brighter (most at the left)
             let fres = ss(0.78, 1.0, d) * (0.06 + 0.08 * ss(0.3, -0.8, u));
-            let dark = [0.045 + fres, 0.048 + fres * 1.04 + 0.015 * cool, 0.054 + fres * 1.1 + 0.035 * cool];
+            let dark = [0.045 + fres, 0.048 + fres * 1.04, 0.054 + fres * 1.1];
             let a_dark = 0.88 + 0.06 * (1.0 - ss(0.5, 0.95, d));
-            // below: clear glass, darkest just under the dark part and toward its sides, milky and lighter lower
-            // down; a soft bright crescent of bent light inside the lower edge (most at the bottom right)
-            let vb = (v - bound).max(0.0);
+            // the bottom: clear glass when quiet (darkest just under the light and toward its sides, milky lower
+            // down, a soft crescent of bent light inside its lower edge), a darker lobe when talking
+            let vb = (v - bot).max(0.0);
             let under = (1.0 - ss(0.0, 0.45, vb)) * (0.35 + 0.65 * ss(0.10, 0.80, u.abs()));
             let crescent = (-((d - 0.86) / 0.09).powi(2)).exp() * ss(0.25, 0.85, v) * (0.25 + 0.75 * ss(-0.2, 0.8, u));
             let edge_dark = ss(0.80, 0.98, d) * ss(0.1, 0.8, v);
-            let a_low = 0.25 + 0.55 * under + 0.40 * edge_dark;
-            let milk = (0.085 * (1.0 - under) + 0.012 * under) * (1.0 - 0.7 * edge_dark) + 0.11 * crescent;
-            let low = [milk, milk, milk * 1.02];
-            let mut a = a_dark * above + a_low * (1.0 - above);
+            let a_low = (0.25 + 0.55 * under + 0.40 * edge_dark) * (1.0 - 0.45 * open) + 0.62 * open;
+            let milk = ((0.040 * (1.0 - under) + 0.010 * under) * (1.0 - 0.7 * edge_dark) + 0.06 * crescent)
+                * (1.0 - 0.45 * open)
+                + 0.03 * open;
+            let low = [milk, milk * 1.01, milk * 1.05];
+            let wt = lobe_t;
+            let wb = (1.0 - lobe_t) * lobe_b;
+            let wband = 1.0 - wt - wb;
+            let mut a = a_dark * wt + a_low * wb + 0.5 * wband;
             let mut rgb = [
-                dark[0] * above + low[0] * (1.0 - above),
-                dark[1] * above + low[1] * (1.0 - above),
-                dark[2] * above + low[2] * (1.0 - above),
+                dark[0] * wt + low[0] * wb + 0.06 * wband,
+                dark[1] * wt + low[1] * wb + 0.06 * wband,
+                dark[2] * wt + low[2] * wb + 0.07 * wband,
             ];
             // -- the light ------------------------------------------------------------------------------------
             let mut l = light(x, v);
@@ -4712,42 +5371,56 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32) {
                     *lc += light(col_of(u * k), v * k)[c] * rim * rim_bend;
                 }
             }
-            // a faint line of light along the edge of the dark glass, only near the rim
-            let hl = (1.0 - ss(0.0, 0.03, (v - bound).abs())) * 0.07 * ss(0.70, 0.98, d) * s;
+            // talking: the band between the lobes is milky light, a white heart in its middle
+            if open > 0.001 {
+                let mid = (top + bot) * 0.5;
+                let half = ((bot - top) * 0.5).max(0.01);
+                let z = (v - mid) / half;
+                let hu = (u - 0.7 * (ct - 0.05)) / (0.22 + 0.08 * open + 0.12 * over);
+                let heart = (-(hu * hu * hu * hu) - (z * 0.85).powi(4)).exp();
+                let milk = 0.22 + 0.10 * (-(u / 0.75).powi(2)).exp() + 0.16 * over;
+                let b = open * (milk + 0.85 * heart * (0.6 + 0.4 * q - 0.1 * over));
+                let wt = cw[9];
+                let rim_in = ss(-0.02, 0.01, inner);
+                for (c, lc) in l.iter_mut().enumerate() {
+                    // how far this colour reaches past the top edge and past the bottom one
+                    let k = c as f32 * 0.5;
+                    let kt = k + (1.0 - 2.0 * k) * wt;
+                    let kb = 1.0 - kt;
+                    let bc = (1.0 - lobe(top - kt * disp - v)) * (1.0 - lobe(v - bot - kb * disp)) * rim_in;
+                    *lc += bc * b;
+                }
+            }
+            // a faint line of light where the lobes meet, only near the rim
+            let hl = (1.0 - ss(0.0, 0.03, (v - top).abs().min((v - bot).abs()))) * 0.09 * ss(0.72, 0.98, d) * s;
             for lc in l.iter_mut() {
                 *lc += hl;
             }
-            // its glow: a wide soft cloud over it (in the dark glass) and a softer one under it (in the clear)
-            let gx = u / (0.62 + 0.20 * q);
-            let up = (c1 - v).max(0.0) / (0.30 + 0.12 * q);
-            let dn = (v - c1).max(0.0) / (0.42 + 0.10 * q);
-            let gu = glow_up * (-(gx * gx) - up * up).exp() * (0.3 + 0.7 * above) * (1.0 - ss(c1, c1 + 0.22, v));
-            let gd = glow_dn * (-(gx * gx * 0.7) - dn * dn).exp() * (1.0 - above);
-            let tint_up = [1.0 - 0.45 * cool, 0.86 - 0.02 * cool, 0.84 + 0.16 * cool];
+            // the glow: a warm cloud rising over the light into the top lobe, a cool one under it
+            let gx = (u - rc) / (0.40 + 0.20 * open);
+            let up = (top - v).max(0.0) / (0.48 + 0.10 * q);
+            let dn = (v - bot).max(0.0) / (0.55 + 0.08 * q);
+            let gu = glow_up * (-(gx * gx) - up * up).exp() * wt;
+            let gd = glow_dn * (-(gx * gx * 1.1) - dn * dn).exp() * wb;
             for c in 0..3 {
-                l[c] += gu * tint_up[c] + gd * [1.0, 0.98, 0.96][c];
-            }
-            // loudest: a bright cloud of light over the top of the ball, and the whole edge lit
-            if flood > 0.001 {
-                let fz = ((u + 0.15 * (0.6 * ph).sin()) / 0.80).powi(2) + ((v + 0.62) / 0.30).powi(2);
-                let f = flood * (0.50 * (-fz).exp() + 0.20 * ss(0.85, 1.0, d));
-                for lc in l.iter_mut() {
-                    *lc += f;
-                }
+                l[c] += gu * col_up[c] + gd * col_dn[c];
             }
             // (seen through the glass the colours are a little paler)
             let avg = (l[0] + l[1] + l[2]) / 3.0;
             for lc in l.iter_mut() {
-                *lc = *lc * 0.75 + avg * 0.25;
+                *lc = *lc * 0.78 + avg * 0.22;
             }
             let m = l[0].max(l[1]).max(l[2]).min(1.0);
             for c in 0..3 {
                 rgb[c] = rgb[c] * (1.0 - m) + l[c].min(1.0);
             }
             a = a * (1.0 - m) + m;
-            // -- the fine bright rim round the glass (strongest along the bottom and the top left) --------------
+            // -- the fine bright rim round the glass (strongest along the bottom and the top left), brighter as the
+            // voice gets louder --
             let ang = v.atan2(u);
-            let edge = ss(0.945, 0.99, d) * (0.05 + 0.40 * ss(0.0, 1.0, ang.sin()) + 0.25 * ss(0.2, -0.9, u + v));
+            let edge = ss(0.945, 0.99, d)
+                * (0.05 + 0.22 * ss(0.0, 1.0, ang.sin()) + 0.25 * ss(0.2, -0.9, u + v) + 0.45 * open * q);
+            let edge = edge.min(1.0);
             for c in rgb.iter_mut() {
                 *c = *c * (1.0 - edge) + edge;
             }
@@ -5245,8 +5918,8 @@ fn glyph(p: &mut Painter, r: Rect, h: &Hit, img: Option<&ImageData>) {
         }
     }
     if let Some(i) = img {
-        // (an app with only Windows' icon: clear glass, as in the dock)
-        if h.kind == Kind::App && crate::dock::is_plain_icon(i.id) {
+        // (p569: an app with only Windows' icon shows that icon; clear glass only with the dock's clear icons on)
+        if h.kind == Kind::App && crate::dock::clear_look() && crate::dock::is_plain_icon(i.id) {
             clear_app(p, r, i);
             return;
         }
@@ -5314,11 +5987,11 @@ const CLEAR_RIM: [(f32, Color); 5] = [
 ];
 
 /// The 3D model: lit triangles (or, for a very big model, its edges), seen from `yaw`/`pitch`.
-fn draw_model(p: &mut Painter, v: &[[f32; 3]], area: Rect, yaw: f32, pitch: f32) {
+fn draw_model(p: &mut Painter, v: &[[f32; 3]], area: Rect, yaw: f32, pitch: f32, zoom: f32) {
     let n = v.len() / 3;
     let (sy, cy) = yaw.sin_cos();
     let (sp, cp) = pitch.sin_cos();
-    let scale = area.w.min(area.h) * 0.40;
+    let scale = area.w.min(area.h) * 0.40 * zoom;
     let (ox, oy) = (area.cx(), area.cy());
     let rot = |q: &[f32; 3]| -> [f32; 3] {
         let x = q[0] * cy + q[2] * sy;
@@ -5389,10 +6062,14 @@ fn mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
     Rect::centered(x, y, 36.0, 36.0)
 }
 
+/// (p569: `pulse` is how lit it is: 0 is out, as Apple's caret between its fades.)
 /// The text caret: a bright white line whose glow shades from blue at the top through violet to warm at the
 /// bottom, and pulses. The glow is many very faint layers, so it fades with no visible steps.
 fn caret(p: &mut Painter, x: f32, cy: f32, h: f32, pulse: f32) {
-    let a = 0.30 + 0.70 * pulse;
+    let a = pulse.clamp(0.0, 1.0);
+    if a < 0.005 {
+        return;
+    }
     const N: usize = 14;
     for i in 0..N {
         let f = 1.0 - i as f32 / N as f32; // 1 at the outside, 0 near the line
@@ -5792,8 +6469,8 @@ impl Launcher {
                     s.ghost.clear();
                 }
                 // opening: it grows out of the bar from 45 % with a quick ease out (about 0.15 s)
-                // p568: calmer: about 0.36 s (Apple's is a quarter of a second), on the same curve
-                s.pk = (s.pk + dt / 0.36).min(1.0);
+                // p569: a little quicker than 568: about 0.28 s (Apple's is a quarter of a second), on the same curve
+                s.pk = (s.pk + dt / 0.28).min(1.0);
             }
             let keep = s.sh;
             // the results panel is a spring: it overshoots a little when it opens and settles
@@ -5828,14 +6505,22 @@ impl Launcher {
             // (p555: thinking, as in the video: the bar snaps into the pill in about four frames with no bounce, and
             // the pill widens smoothly when its words change)
             let apple = s.phase == Phase::Working;
-            let (hk, hd) = if apple { (900.0, 60.0) } else { (sk, sd) };
+            // p569: on its way to the orb the shape moves as Apple's does: it snaps into the capsule in about 0.07 s,
+            // then rounds into the ball in about 0.15 s, with no bounce
+            let to_orb = s.voice.is_some() && s.phase == Phase::Find;
+            let orb_spring = if s.mk < 0.9 { (2600.0, 102.0) } else { (625.0, 50.0) };
+            let (hk, hd) = if apple {
+                (900.0, 60.0)
+            } else if to_orb {
+                orb_spring
+            } else {
+                (sk, sd)
+            };
             // p566: Siri's pill waits about 40 ms (while its words go) before it grows into the card, as Apple's does
             let sdt = if morph && s.a_work > 0.57 { 0.0 } else { dt };
             spring_k(&mut s.top, &mut s.vt, t, sdt, hk, hd);
-            // (on its way to the orb the bar gets thin first and narrows after, as in the video)
-            let to_orb = s.voice.is_some() && s.phase == Phase::Find;
             let (wk, wd) = if to_orb {
-                (sk * 0.45, sd * 0.68)
+                orb_spring
             } else if apple {
                 if s.t_work < 0.6 {
                     (1600.0, 80.0)
@@ -6415,11 +7100,20 @@ impl Launcher {
     fn sp_look_close(&mut self) {
         self.sp.phase = if std::mem::take(&mut self.sp.back_siri) { Phase::Siri } else { Phase::Find };
         if let Some(l) = self.sp.look.take() {
-            if let LookBody::Pdf(pdf) = l.body {
-                pdf.stop();
-                for img in pdf.pages.into_iter().flatten() {
-                    self.res.forget(img.id);
+            match l.body {
+                LookBody::Pdf(pdf) => {
+                    pdf.stop();
+                    for img in pdf.pages.into_iter().flatten() {
+                        self.res.forget(img.id);
+                    }
                 }
+                // p569: the video stops (its player is let go with it), and its first picture is forgotten
+                LookBody::Video(mut v) => {
+                    if let Some(img) = v.poster.take() {
+                        self.res.forget(img.id);
+                    }
+                }
+                _ => {}
             }
         }
         self.sp.drag = None;
@@ -6591,6 +7285,13 @@ impl Launcher {
                 add("Quick Look", KG::Eye, KWhat::Look);
                 add("Ask Siri about it", KG::Spark, KWhat::Siri);
             }
+            // p569: an app's picture, chosen here (the dock and the switcher show it too)
+            if h.kind == Kind::App {
+                add("Change Icon", KG::Picture, KWhat::Icon);
+                if own_icon(&h) {
+                    add("Default Icon", KG::Restart, KWhat::IconBack);
+                }
+            }
         }
         add("Add a file for Siri", KG::Plus, KWhat::Add);
         v
@@ -6702,6 +7403,24 @@ impl Launcher {
             KWhat::Close => {
                 self.hide();
                 return;
+            }
+            KWhat::Icon => {
+                if let Some(h) = self.cur().cloned() {
+                    // (the picker is a window of its own: the launcher stays while it is open)
+                    self.sp.dlg = Some(Instant::now());
+                    match crate::dock::choose_icon(self.hwnd, &h.path, &h.name) {
+                        Ok(()) => self.sp.note = format!("{} has a new icon.", h.name),
+                        Err(Some(e)) => self.sp.note = e,
+                        Err(None) => {}
+                    }
+                    self.sp.dlg = Some(Instant::now());
+                }
+            }
+            KWhat::IconBack => {
+                if let Some(h) = self.cur().cloned() {
+                    crate::dock::drop_icon(&h.path, &h.name);
+                    self.sp.note = format!("{} has its own icon again.", h.name);
+                }
             }
         }
         self.kick();
@@ -7629,6 +8348,14 @@ impl Launcher {
                 return;
             }
         }
+        // p569: a click on a video pauses it, or plays it again
+        if self.sp.phase == Phase::Look && hot.area.contains(x, y) {
+            if let Some(Look { body: LookBody::Video(v), .. }) = self.sp.look.as_mut() {
+                v.toggle();
+                self.draw(gfx);
+                return;
+            }
+        }
         if self.sp.kmenu {
             match self.sp.kbeads.iter().position(|r| r.contains(x, y)) {
                 Some(i) => self.sp_krun(gfx, i),
@@ -7796,6 +8523,10 @@ impl Launcher {
         let d = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 / 120;
         if self.sp.phase == Phase::Look {
             if let Some(l) = self.sp.look.as_mut() {
+                // p569: the wheel brings a model nearer or farther
+                if matches!(l.body, LookBody::Model(_)) {
+                    l.zoom = (l.zoom * 1.15f32.powi(d)).clamp(0.4, 5.0);
+                }
                 let step = if matches!(l.body, LookBody::Pdf(_)) { 120.0 } else { 40.0 };
                 l.scroll = (l.scroll - d as f32 * step).clamp(0.0, l.max_scroll);
             }
@@ -7805,6 +8536,13 @@ impl Launcher {
         self.sp.stick = false;
         self.ai.scroll = (self.ai.scroll - d as f32 * 36.0).clamp(0.0, self.ai.max_scroll);
         self.draw(gfx);
+    }
+
+    /// p569: the launcher goes: a video in Quick Look stops with it (its player let go, no sound left behind)
+    pub(super) fn sp_video_stop(&mut self) {
+        if let Some(Look { body: LookBody::Video(v), .. }) = self.sp.look.as_mut() {
+            v.stop();
+        }
     }
 
     /// Only the pill (or capsule, or card), the button under it and the panel take clicks; the rest of the
@@ -8135,7 +8873,8 @@ impl Launcher {
         // how long the capsule has been thinking (for the words coming in); all in once it has stopped
         let t_rev = if self.sp.phase == Phase::Working { self.sp.t_work } else { 9.0 };
         // the pill's own contents leave as the orb comes
-        let a_find = a_find * (1.0 - orb_raw);
+        // (p569: gone as soon as the bar starts to move, as in the video)
+        let a_find = a_find * (1.0 - ((orb_raw - 0.3) / 0.3).clamp(0.0, 1.0));
         let (label, label_prev, label_t) = (self.sp.label, self.sp.label_prev, logic::ease_out(self.sp.label_t));
         let (lt_new, lt_old) = (label_text(label, &self.sp.bubble), label_text(label_prev, &self.sp.bubble));
         // (p555: the words' change, the thinking clock, and how wide the pill is meant to be)
@@ -8152,7 +8891,10 @@ impl Launcher {
         let spin = self.sp.spin;
         let now_t = self.sp.born.elapsed().as_secs_f32();
         let ghost = self.sp_ghost();
-        let pulse = 0.5 + 0.5 * (self.sp.born.elapsed().as_secs_f32() * std::f32::consts::TAU / 1.1).cos();
+        // p569: the caret fades out and in as Apple's does (see `caret_level`); the mic keeps its slow breath
+        let caret_t = crate::ui::caret_clock(1, &self.query).min(self.sp.born.elapsed().as_secs_f32());
+        let pulse = crate::ui::caret_level(caret_t);
+        let mic_pulse = 0.5 + 0.5 * (self.sp.born.elapsed().as_secs_f32() * std::f32::consts::TAU / 1.1).cos();
         let waiting = self.ai.state == AiState::Waiting;
         if !waiting {
             // (the thinking words start over with the next question)
@@ -8615,7 +9357,29 @@ impl Launcher {
                 } else {
                     0.4
                 };
-                orb(&mut p, shape, orb_raw * orb_raw, now_t, live, heard);
+                // p569: the bar becomes the orb as in the video: a ribbon of prism light runs across the bar while it
+                // darkens; as it draws in, it takes on the ball's glass (dark over the top, clear below, a bright rim),
+                // and the ball's own light takes over from the ribbon as the shape turns round
+                let asp = shape.w / shape.h.max(1.0);
+                let round = {
+                    let q = ((1.25 - asp) / 0.20).clamp(0.0, 1.0);
+                    q * q * (3.0 - 2.0 * q)
+                };
+                let glass = ((orb_raw - 0.3) / 0.4).clamp(0.0, 1.0);
+                let ribbon = (orb_raw / 0.3).clamp(0.0, 1.0) * (1.0 - round);
+                if ribbon * (1.0 - glass) > 0.01 && p.push_round_clip(shape, shape_r) {
+                    p.alpha = base * ribbon * (1.0 - glass);
+                    p.fill_rect(shape, Color::black(0.55 * ((orb_raw - 0.1) / 0.5).clamp(0.0, 1.0)));
+                    p.alpha = base;
+                    p.pop_round_clip();
+                }
+                orb(&mut p, shape, orb_raw * glass, round, now_t, live, heard);
+                if ribbon > 0.01 && p.push_round_clip(shape, shape_r) {
+                    p.alpha = base * ribbon;
+                    morph_ribbon(&mut p, shape, now_t);
+                    p.alpha = base;
+                    p.pop_round_clip();
+                }
                 // the white rims of the launcher's glass round the orb too (light at the top left and bottom right)
                 p.alpha = base * orb_raw;
                 lit_rim(&mut p, shape, shape_r, orb_raw);
@@ -8690,7 +9454,7 @@ impl Launcher {
                     };
                     p.text(ph, Rect::new(tx, row.y, tw, row.h), &TextStyle::new(19.0, Color::white(0.55)));
                     caret(&mut p, tx - 1.0, row.cy(), 22.0, pulse);
-                    hot.mic = mic(&mut p, shape.right() - 33.0, row.cy(), mic_k, pulse);
+                    hot.mic = mic(&mut p, shape.right() - 33.0, row.cy(), mic_k, mic_pulse);
                 } else {
                     // what is typed: too long for one line, it carries on onto new lines underneath (the bar grows
                     // to fit, up to four lines; past that the first lines scroll away). The small bar at the top
@@ -8760,7 +9524,7 @@ impl Launcher {
                             glyph(&mut p, grow(ir, 0.70 + 0.30 * pop(age / 0.34)), h, pick_img(&self.icons, h));
                             p.alpha = base * a_find;
                         }
-                        _ => hot.mic = mic(&mut p, shape.right() - 33.0, top_cy, mic_k, pulse),
+                        _ => hot.mic = mic(&mut p, shape.right() - 33.0, top_cy, mic_k, mic_pulse),
                     }
                 }
                 // a sum: its answer in a card inside the pill
@@ -8972,7 +9736,32 @@ impl Launcher {
                     p.text_blurred(&lt_old, line(-4.0 * fo, ow), &st, 6.0 * fo);
                 }
                 let r = r.clamp(0.0, 1.0);
-                if r > 0.001 {
+                // p569: as in the video, a new line of words comes in word by word from the left, each word out of
+                // its own blur where it will stand (the first word starts at once, the last a little later)
+                let words: Vec<&str> = if label != 0 && r < 1.0 { lt_new.split(' ').collect() } else { Vec::new() };
+                if words.len() > 1 {
+                    let n = words.len() as f32;
+                    let mut pre = String::new();
+                    for (i, wd) in words.iter().enumerate() {
+                        if i > 0 {
+                            pre.push(' ');
+                        }
+                        pre.push_str(wd);
+                        let ri = ((lt_raw - 0.2 - 0.22 * i as f32 / n) / 0.45).clamp(0.0, 1.0);
+                        if ri <= 0.001 || wd.is_empty() {
+                            continue;
+                        }
+                        let (ww, _) = p.measure(wd, &st);
+                        let (pw_, _) = p.measure(&pre, &st);
+                        p.alpha = base * a_work * (1.0 - (1.0 - ri) * (1.0 - ri)) * breath(lit);
+                        let blur = 6.0 * (1.0 - ri).powf(1.5);
+                        if blur > 0.3 {
+                            p.text_blurred(wd, line(pw_ - ww, ww), &st, blur);
+                        } else {
+                            p.text(wd, line(pw_ - ww, ww), &st);
+                        }
+                    }
+                } else if r > 0.001 {
                     p.alpha = base * a_work * (1.0 - (1.0 - r) * (1.0 - r)) * breath(lit);
                     let blur = 6.0 * (1.0 - r).powf(1.5);
                     if blur > 0.3 {
@@ -9124,13 +9913,75 @@ impl Launcher {
                                 look.scroll = look.scroll.clamp(0.0, look.max_scroll);
                             }
                         }
+                        LookBody::Video(v) => {
+                            // p569: the video as it plays (its first picture until it starts); a click pauses it
+                            v.sync();
+                            plate(&mut p);
+                            let (iw, ih) = match (&v.pic, &v.poster) {
+                                (Some(f), _) => (f.0 as f32, f.1 as f32),
+                                (None, Some(i)) => (i.width.max(1) as f32, i.height.max(1) as f32),
+                                _ => (16.0, 9.0),
+                            };
+                            let k = (area.w / iw).min(area.h / ih);
+                            let r = Rect::centered(area.cx(), area.cy(), iw * k, ih * k);
+                            if let Some((w, h, px)) = &v.pic {
+                                let clipped = p.push_round_clip(r, 10.0);
+                                p.draw_pixels(r, *w, *h, px, 1.0);
+                                if clipped {
+                                    p.pop_round_clip();
+                                }
+                            } else if let Some(i) = &v.poster {
+                                p.image(i, r, 10.0, 1.0);
+                            }
+                            if v.failed {
+                                p.text(
+                                    "This video can\u{2019}t be played here",
+                                    Rect::new(area.x, area.bottom() - 30.0, area.w, 20.0),
+                                    &TextStyle::new(11.5, dim).center(),
+                                );
+                            } else {
+                                if v.paused || v.pic.is_none() {
+                                    // the play button
+                                    let (cx, cy) = (r.cx(), r.cy());
+                                    p.fill_rounded(
+                                        Rect::centered(cx, cy, 54.0, 54.0),
+                                        27.0,
+                                        Color::rgba(0.0, 0.0, 0.0, 0.45),
+                                    );
+                                    if let Some(g) = p.path(|b| {
+                                        b.move_to(cx - 7.0, cy - 11.0);
+                                        b.line_to(cx + 12.0, cy);
+                                        b.line_to(cx - 7.0, cy + 11.0);
+                                        b.close();
+                                    }) {
+                                        p.fill_geometry(&g, Color::white(0.92));
+                                    }
+                                }
+                                // how far it has played
+                                let (at, of) = v.times();
+                                if of > 0.0 {
+                                    let bar = Rect::new(r.x + 14.0, r.bottom() - 12.0, (r.w - 28.0).max(1.0), 3.0);
+                                    p.fill_rounded(bar, 1.5, Color::white(0.25));
+                                    let done = Rect::new(bar.x, bar.y, bar.w * (at / of).clamp(0.0, 1.0), bar.h);
+                                    p.fill_rounded(done, 1.5, Color::white(0.85));
+                                }
+                            }
+                        }
                         LookBody::Model(tris) => {
                             plate(&mut p);
                             p.push_clip(area);
-                            draw_model(&mut p, tris, area, look.yaw, look.pitch);
+                            draw_model(&mut p, tris, area, look.yaw, look.pitch, look.zoom);
                             p.pop_clip();
+                            // p569: what the model is like (its size, volume and area)
+                            if !look.facts.is_empty() {
+                                p.text(
+                                    &look.facts,
+                                    Rect::new(area.x, area.bottom() - 46.0, area.w, 20.0),
+                                    &TextStyle::new(11.5, ink).center(),
+                                );
+                            }
                             p.text(
-                                "Drag to turn",
+                                "Drag to turn \u{00B7} scroll to zoom",
                                 Rect::new(area.x, area.bottom() - 26.0, area.w, 20.0),
                                 &TextStyle::new(10.5, dim).center(),
                             );
@@ -9417,7 +10268,7 @@ impl Launcher {
                     p.text(&shown, ir, &ist);
                     caret(&mut p, ir.x + qw.min(ir.w) + 1.5, inp.cy(), 20.0, pulse);
                 }
-                hot.mic = mic(&mut p, c.right() - 32.0, iy, mic_k, pulse);
+                hot.mic = mic(&mut p, c.right() - 32.0, iy, mic_k, mic_pulse);
                 // the screen button (Settings → Gemini → "Let Siri see your screen"): pressed, the picture of the screen
                 // goes with the next question for sure (otherwise Siri looks only when the question is about the screen)
                 SCREEN_BTN.with(|b| b.set(ZERO));
@@ -9599,7 +10450,9 @@ impl Launcher {
                 // nothing pulses on the preview
                 let _ = KillTimer(Some(self.hwnd), T_BLINK);
             } else {
-                SetTimer(Some(self.hwnd), T_BLINK, 45, None);
+                // p569: the next frame when the caret next changes (a frame every 33 ms while it fades)
+                let t = crate::ui::caret_clock(1, &self.query).min(self.sp.born.elapsed().as_secs_f32());
+                SetTimer(Some(self.hwnd), T_BLINK, crate::ui::caret_wait_ms(t), None);
             }
         }
     }

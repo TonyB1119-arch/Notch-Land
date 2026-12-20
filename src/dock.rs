@@ -1209,6 +1209,11 @@ impl Dock {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_SCAN => {
+                // p569: a picture was chosen in the launcher: the dock shows it too
+                let files = ICON_FILES.load(Ordering::Relaxed);
+                if ICON_FILES_SEEN.swap(files, Ordering::Relaxed) != files {
+                    self.reload_icons(gfx);
+                }
                 let changed = self.refresh_items();
                 if self.shown {
                     self.raise();
@@ -1783,12 +1788,13 @@ fn bounce_lift(key: &str, has_window: bool) -> f32 {
 
 /// Where each cell of the dock sits for a pointer at `mx` (x in dips inside the window).
 /// `divider[k]` marks a thin separator; icons grow in a bell curve around the pointer (`engage`
-/// 0..1 fades the effect in and out). Returns (x, width) per cell with the whole row centred.
+/// 0..1 fades the effect in and out). Returns (x, width) per cell; at rest the row is centred.
 fn layout(divider: &[bool], win_w: f32, base: f32, mag: f32, gap: f32, mx: f32, engage: f32) -> Vec<(f32, f32)> {
     let n = divider.len();
     let rest = |k: usize| if divider[k] { 2.0 } else { base };
     let total0: f32 = (0..n).map(rest).sum::<f32>() + gap * n.saturating_sub(1) as f32;
-    let mut x = (win_w - total0) * 0.5;
+    let x0 = (win_w - total0) * 0.5;
+    let mut x = x0;
     let sigma = base * 1.15;
     let mut centres = Vec::with_capacity(n);
     for k in 0..n {
@@ -1805,8 +1811,17 @@ fn layout(divider: &[bool], win_w: f32, base: f32, mag: f32, gap: f32, mx: f32, 
             }
         })
         .collect();
+    // p569: the row grows from the pointer: each icon's growth pushes the icons beyond it away from the pointer
+    // (half each way for the one under it), so toward either end of the dock the icons away from the pointer keep
+    // their places while it moves (only the growing icons move); in the middle the centred row is already still
     let total: f32 = widths.iter().sum::<f32>() + gap * n.saturating_sub(1) as f32;
-    let mut x = (win_w - total) * 0.5;
+    let centred = (win_w - total) * 0.5;
+    let pushed = x0
+        - (0..n).map(|k| (widths[k] - rest(k)) * (0.5 - 0.5 * (1.6 * (centres[k] - mx) / sigma).tanh())).sum::<f32>();
+    let edge = (mx - x0).min(x0 + total0 - mx);
+    let t = ((edge - 0.5 * sigma) / (2.0 * sigma)).clamp(0.0, 1.0);
+    let lean = 1.0 - t * t * (3.0 - 2.0 * t);
+    let mut x = centred + (pushed - centred) * lean;
     widths
         .into_iter()
         .map(|w| {
@@ -2178,6 +2193,11 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
     for name in [&it.label, &stem].into_iter().chain(extra) {
         cands.push(dir.join(format!("{name}.png")));
         cands.push(dir.join(format!("{}.png", name.to_ascii_lowercase())));
+        // p569: a name with letters a file name can't have is saved with _ in their place
+        let safe = file_safe(name);
+        if safe != *name {
+            cands.push(dir.join(format!("{safe}.png")));
+        }
     }
     for c in cands {
         if let Ok(bytes) = std::fs::read(&c) {
@@ -2196,6 +2216,75 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
         mark_plain(i.id);
     }
     img
+}
+
+/// p569: the clear glass look for apps with only Windows' icon (the dock's "clear icons" setting); off, they show
+/// their own icon.
+static CLEAR_LOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_clear_look(on: bool) {
+    CLEAR_LOOK.store(on, Ordering::Relaxed);
+}
+
+/// p569: whether an app with only Windows' icon is drawn as clear glass (in the launcher and the volume pop-up).
+pub fn clear_look() -> bool {
+    CLEAR_LOOK.load(Ordering::Relaxed)
+}
+
+/// p569: pictures chosen (or taken away) outside the dock, counted: the dock loads its icons again at its next look.
+static ICON_FILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ICON_FILES_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn icons_changed() {
+    ICON_FILES.fetch_add(1, Ordering::Relaxed);
+    ICON_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// p569: a name as a file name: the letters Windows refuses in one become _.
+fn file_safe(name: &str) -> String {
+    name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect()
+}
+
+/// p569: the launcher's Change Icon: a picture chosen for whatever `path` opens (called `name`), saved in the
+/// dock-icons folder under the name the dock looks for first. Err(None): the picker was closed; Err(Some): why not.
+pub fn choose_icon(owner: HWND, path: &str, name: &str) -> Result<(), Option<String>> {
+    let (names, _) = icon_names(path, name);
+    let Some(first) = names.first().map(|n| file_safe(n)) else {
+        return Err(Some("This app has no name to keep a picture under.".into()));
+    };
+    let src = pick_image(owner).ok_or(None)?;
+    let bytes = std::fs::read(&src).map_err(|e| Some(format!("Couldn't read that picture ({e}).")))?;
+    if decode(&bytes, 64).is_none() {
+        return Err(Some("That file isn't a picture Windows can open.".into()));
+    }
+    let _ = std::fs::create_dir_all(icons_dir());
+    // (the old picture under the same name, in any spelling, goes first)
+    for f in [first.clone(), first.to_ascii_lowercase()] {
+        let _ = std::fs::remove_file(icons_dir().join(format!("{f}.png")));
+    }
+    std::fs::write(icons_dir().join(format!("{first}.png")), &bytes)
+        .map_err(|e| Some(format!("Couldn't keep the picture ({e}).")))?;
+    icons_changed();
+    Ok(())
+}
+
+/// p569: the launcher's Default Icon: every picture chosen for whatever `path` opens is taken away again.
+pub fn drop_icon(path: &str, name: &str) {
+    let (names, _) = icon_names(path, name);
+    for n in &names {
+        for f in [n.clone(), n.to_ascii_lowercase(), file_safe(n)] {
+            let _ = std::fs::remove_file(icons_dir().join(format!("{f}.png")));
+        }
+    }
+    icons_changed();
+}
+
+/// p569: whether a picture of its own was chosen for whatever `path` opens.
+pub fn has_own_icon(path: &str, name: &str) -> bool {
+    let (names, _) = icon_names(path, name);
+    names.iter().any(|n| {
+        [n.clone(), n.to_ascii_lowercase(), file_safe(n)].iter().any(|f| icons_dir().join(format!("{f}.png")).is_file())
+    })
 }
 
 /// The pictures that are only the shell's icon (no picture of the app's own in the dock-icons folder), by id.
@@ -2232,9 +2321,9 @@ fn share_pins(items: &[Item]) {
     ICON_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The picture the dock shows for whatever `path` opens: a pinned item's own icon file, a .png named like
-/// it in the dock-icons folder, else the shell's icon (so the launcher matches the dock).
-pub fn icon_for_path(path: &str, name: &str) -> Option<ImageData> {
+/// p569: the names a picture for whatever `path` opens is looked for under, best first (the pin's, the
+/// app's own, its program's), and a pinned item's own icon file.
+fn icon_names(path: &str, name: &str) -> (Vec<String>, Option<String>) {
     let low = path.to_ascii_lowercase();
     // Store apps ("shell:AppsFolder, Package!App") have no file name worth comparing
     let store = low.starts_with("shell:");
@@ -2265,11 +2354,18 @@ pub fn icon_for_path(path: &str, name: &str) -> Option<ImageData> {
         names.push(nice_name(path));
     }
     names.retain(|n| !n.is_empty());
+    (names, pin.and_then(|p| p.2))
+}
+
+/// The picture the dock shows for whatever `path` opens: a pinned item's own icon file, a .png named like
+/// it in the dock-icons folder, else the shell's icon (so the launcher matches the dock).
+pub fn icon_for_path(path: &str, name: &str) -> Option<ImageData> {
+    let (names, png) = icon_names(path, name);
     let it = with_key(Item {
         label: names.first().cloned().unwrap_or_default(),
         path: path.to_string(),
         exe: String::new(),
-        png: pin.and_then(|p| p.2),
+        png,
         pinned: false,
         hwnd: 0,
         key: String::new(),

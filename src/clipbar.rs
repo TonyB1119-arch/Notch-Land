@@ -700,6 +700,7 @@ impl ClipBar {
         if want && !self.blink_on {
             self.blink_on = true;
             self.caret_on = true;
+            crate::ui::caret_restart(3);
             unsafe {
                 SetTimer(Some(self.hwnd), T_BLINK, 530, None);
             }
@@ -1093,8 +1094,13 @@ impl ClipBar {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_BLINK => {
-                self.caret_on = !self.caret_on;
+                // p569: the caret fades (see `caret_level`): the next frame comes when it next changes
+                self.caret_on = true;
                 self.draw(gfx);
+                let t = crate::ui::caret_clock(3, &self.query);
+                unsafe {
+                    SetTimer(Some(self.hwnd), T_BLINK, crate::ui::caret_wait_ms(t), None);
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_ANIM => {
@@ -1430,9 +1436,11 @@ fn paint_head(p: &mut Painter, v: &View) {
             p.text(v.query, tr, &st);
             p.measure(v.query, &st).0.min(tr.w)
         };
-        if v.caret_on && v.search_t > 0.5 {
+        // p569: the caret fades out and in as Apple's does
+        let lit = crate::ui::caret_level(crate::ui::caret_clock(3, v.query));
+        if v.caret_on && lit > 0.005 && v.search_t > 0.5 {
             let cx = tr.x + tw + 1.0;
-            p.line(cx, cur.cy() - 7.0, cx, cur.cy() + 7.0, 1.3, Color::white(0.9));
+            p.line(cx, cur.cy() - 7.0, cx, cur.cy() + 7.0, 1.3, Color::white(0.9 * lit));
         }
         // the cross at the right end puts the search away
         let cr = hr.close;

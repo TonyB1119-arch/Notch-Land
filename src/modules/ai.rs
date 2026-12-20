@@ -323,7 +323,9 @@ impl Module for Ai {
         // caret blink while the page is on screen; the loader and fades
         // request their own frames from draw_page while they run
         let visible = self.expanded && self.last_draw.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-        (visible && !self.streaming).then(|| Instant::now() + Duration::from_millis(530))
+        // p569: the next frame when the caret next changes
+        let ms = crate::ui::caret_wait_ms(self.last_key.elapsed().as_secs_f32()) as u64;
+        (visible && !self.streaming).then(|| Instant::now() + Duration::from_millis(ms))
     }
 
     fn on_tick(&mut self, cx: &mut Cx) {
@@ -463,10 +465,11 @@ impl Module for Ai {
             }
             ui.p.text(&all, Rect::new(text_r.x - shift, text_r.y, tw + 20.0, text_r.h), &st);
         }
-        let blink = (self.last_key.elapsed().as_millis() / 530).is_multiple_of(2);
-        if focused && blink && !self.streaming {
+        // p569: the caret fades out and in as Apple's does
+        let lit = crate::ui::caret_level(self.last_key.elapsed().as_secs_f32());
+        if focused && lit > 0.005 && !self.streaming {
             let x = text_r.x + caret_x - shift;
-            ui.p.fill_rect(Rect::new(x, field.cy() - 9.0, 1.6, 18.0), accent);
+            ui.p.fill_rect(Rect::new(x, field.cy() - 9.0, 1.6, 18.0), accent.with_a(accent.a * lit));
         }
         ui.p.pop_clip();
         if self.streaming {

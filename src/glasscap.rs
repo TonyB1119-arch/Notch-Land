@@ -109,6 +109,9 @@ struct Maps {
     scale: f32,
     /// How strong its rainbow is (1 = the settings'; the clear look's is fainter).
     rainbow: f32,
+    /// p569: a widget's glass shows only the desktop: where its picture of the screen was last taken (full pixels; it
+    /// is kept while a window lies over the widget)
+    wall_at: Cell<[f32; 4]>,
 }
 
 struct Gpu {
@@ -1831,6 +1834,10 @@ struct Geo {
     hwnd: isize,
     /// p558: which time it was put where it is
     gen: u32,
+    /// p569: a desktop widget's glass (it lies on the desktop, under every window), and where the piece's own shape is
+    /// (small pixels: left, top, right, bottom)
+    widget: bool,
+    own: [f32; 4],
 }
 
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
@@ -1995,6 +2002,13 @@ fn draw_in(
                 nums: [m.blur * group_blur(p.hwnd), t_sat, m.scale, p.op, frost, t_hue, t_k, m.rainbow],
                 hwnd: p.hwnd,
                 gen: p.gen,
+                widget: is_widget(p.hwnd),
+                own: [
+                    (wl as f32 + p.shape[0] - gpu.origin.0 as f32) / DOWN,
+                    (wt as f32 + p.shape[1] - gpu.origin.1 as f32) / DOWN,
+                    (wl as f32 + p.shape[0] + p.shape[2] - gpu.origin.0 as f32) / DOWN,
+                    (wt as f32 + p.shape[1] + p.shape[3] - gpu.origin.1 as f32) / DOWN,
+                ],
             });
         }
         *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
@@ -2005,7 +2019,17 @@ fn draw_in(
             redraw_all();
             return Ok(());
         }
-        geo.sort_by_key(|g| g.pk);
+        // p569: the widgets' glass first (it lies on the desktop, under every window)
+        geo.sort_by_key(|g| (!g.widget, g.pk));
+        // p569: a widget's glass shows only the desktop: the windows of other apps (frame pixels), looked up only when a
+        // widget's glass is drawn again, and whether one lies over a widget or the margin its glass bends in from
+        let over: std::cell::OnceCell<Vec<[f32; 4]>> = std::cell::OnceCell::new();
+        let covered = |g: &Geo| {
+            g.widget && {
+                let s = [g.s1.0, g.s1.1, g.s1.2, g.s1.3];
+                over.get_or_init(|| foreign_rects(gpu.origin)).iter().any(|r| meets(r, &s))
+            }
+        };
         // (the macOS 26 look keeps its three bends, the rainbow, in lighter mode too)
         // (the power saver: one bend; the macOS 26 rim draws its rainbow itself)
         let lite = LITE.load(std::sync::atomic::Ordering::Relaxed)
@@ -2034,6 +2058,8 @@ fn draw_in(
                 let behind = seen
                     .iter()
                     .any(|d| d[0] - 4.0 < g.s1.2 && d[2] + 4.0 > g.s1.0 && d[1] - 4.0 < g.s1.3 && d[3] + 4.0 > g.s1.1);
+                // p569: what changes on a window over a widget is none of the widget's glass's business
+                let behind = behind && !covered(g);
                 if !same || behind {
                     hit[i] = true;
                     change.push(g.at);
@@ -2077,6 +2103,13 @@ fn draw_in(
         let mut edge: Option<(usize, ID2D1BitmapBrush1)> = None;
         for (g, _) in geo.iter().zip(hit.iter()).filter(|(_, h)| **h) {
             let Some(m) = pieces.get(&g.pk).and_then(|p| p.maps.as_ref()) else { continue };
+            // p569: a widget's glass shows only the desktop: while a window of another app lies over it (or over the
+            // margin it bends in from), it keeps the picture of the wallpaper it last had there
+            let s0 = [g.s0.0, g.s0.1, g.s0.2, g.s0.3];
+            if g.widget && m.wall_at.get() == s0 && covered(g) {
+                continue;
+            }
+            m.wall_at.set(s0);
             // (a widget's own glass looks at the picture without the widgets)
             let src: &ID2D1Bitmap1 = match &still {
                 Some(s) if is_widget(g.hwnd) => s,
@@ -2185,10 +2218,33 @@ fn draw_in(
                 let at = Vector2 { X: g.at[0], Y: g.at[1] };
                 dc.DrawImage(img, Some(&at), None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             };
+            // p569: the widgets' glass first, then cleared out of the app's other glass (it lies under every window: the
+            // launcher over a window over a widget showed the widget's glass), then the other glass
+            let lay = |part: Option<&[f32; 4]>| {
+                let near = |g: &Geo| part.map_or(true, |r| meets(&g.at, r));
+                geo.iter().filter(|g| g.widget && near(g)).for_each(&job);
+                for o in geo.iter().filter(|g| !g.widget && near(g)) {
+                    for w in geo.iter().filter(|g| g.widget && near(g)) {
+                        let c = [
+                            o.own[0].max(w.at[0]),
+                            o.own[1].max(w.at[1]),
+                            o.own[2].min(w.at[2]),
+                            o.own[3].min(w.at[3]),
+                        ];
+                        if c[0] < c[2] && c[1] < c[3] {
+                            let clip = D2D_RECT_F { left: c[0], top: c[1], right: c[2], bottom: c[3] };
+                            let _ = dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                            dc.Clear(Some(&CLEAR));
+                            let _ = dc.PopAxisAlignedClip();
+                        }
+                    }
+                }
+                geo.iter().filter(|g| !g.widget && near(g)).for_each(&job);
+            };
             match &area {
                 None => {
                     dc.Clear(Some(&CLEAR));
-                    geo.iter().for_each(&job);
+                    lay(None);
                 }
                 // (only the parts that change: each cleared and its glass drawn again, the rest of the picture untouched)
                 Some(parts) => {
@@ -2196,7 +2252,7 @@ fn draw_in(
                         let clip = D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] };
                         let _ = dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                         dc.Clear(Some(&CLEAR));
-                        geo.iter().filter(|g| meets(&g.at, r)).for_each(&job);
+                        lay(Some(r));
                         let _ = dc.PopAxisAlignedClip();
                     }
                 }
@@ -2622,6 +2678,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             grad: grad_b.cast()?,
             scale: 2.0 * rng,
             rainbow: if clear { CLEAR_RAINBOW } else { 1.0 },
+            wall_at: Cell::new([f32::NAN; 4]),
         })
     }
 }
@@ -2998,6 +3055,62 @@ fn st_rect(h: isize) -> Option<[i32; 4]> {
         }
     }
     (rc.right > rc.left && rc.bottom > rc.top).then_some([rc.left, rc.top, rc.right, rc.bottom])
+}
+
+/// p569: where the windows of other apps are (screen pixels): shown, not minimised, not hidden away on another
+/// desktop, not click-through, and not the desktop's own or the taskbar (which never move). A widget's glass takes its
+/// picture only where none of them lies, so it shows only the desktop.
+fn foreign_screen() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, GetWindowThreadProcessId, IsIconic, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+        };
+        let v = &mut *(lp.0 as *mut Vec<[i32; 4]>);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return BOOL(1);
+        }
+        if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
+            return BOOL(1);
+        }
+        let kind = win_kind(h.0 as isize);
+        if matches!(kind.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return BOOL(1);
+        }
+        if let Some(r) = st_rect(h.0 as isize) {
+            v.push(r);
+        }
+        BOOL(1)
+    }
+    let mut v: Vec<[i32; 4]> = Vec::with_capacity(32);
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(Some(each), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// The same in the live picture's pixels (its corner at `origin` on the screen).
+fn foreign_rects(origin: (i32, i32)) -> Vec<[f32; 4]> {
+    foreign_screen()
+        .iter()
+        .map(|r| {
+            [(r[0] - origin.0) as f32, (r[1] - origin.1) as f32, (r[2] - origin.0) as f32, (r[3] - origin.1) as f32]
+        })
+        .collect()
+}
+
+/// p569: a window of another app lies over this part of the screen (screen pixels: left, top, right, bottom).
+pub fn foreign_over(r: [i32; 4]) -> bool {
+    foreign_screen().iter().any(|w| w[0] < r[2] && r[0] < w[2] && w[1] < r[3] && r[1] < w[3])
 }
 
 /// Where the glass is (screen pixels), with the margin each piece takes its picture from.

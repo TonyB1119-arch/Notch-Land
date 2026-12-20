@@ -1004,6 +1004,24 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// p569: the picture of nothing playing (or of a song with no cover): a plain light squircle, no note, a
+    /// little lighter at the top.
+    pub fn light_squircle(&self, r: Rect, radius: f32) {
+        if r.w < 1.0 || r.h < 1.0 {
+            return;
+        }
+        let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
+        match self.path(|b| b.smooth_rounded_rect(r, rad)) {
+            Some(g) => self.fill_geometry_vgrad(
+                &g,
+                r.y,
+                r.bottom(),
+                &[(0.0, Color::rgba(0.86, 0.86, 0.89, 0.42)), (1.0, Color::rgba(0.80, 0.80, 0.84, 0.32))],
+            ),
+            None => self.fill_rounded(r, rad, Color::rgba(0.84, 0.84, 0.87, 0.36)),
+        }
+    }
+
     pub fn fill_rounded(&self, r: Rect, radius: f32, c: Color) {
         if c.a * self.alpha <= 0.001 || r.w <= 0.0 || r.h <= 0.0 {
             return;

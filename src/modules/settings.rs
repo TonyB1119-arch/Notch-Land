@@ -1890,7 +1890,14 @@ impl Settings {
             "launcher",
             "lit_fade",
         );
-        toggle_row(ui, dock_row(body, 42, page), "Dock: clear icons (glass)", d.clear_icons, "dock", "clear_icons");
+        toggle_row(
+            ui,
+            dock_row(body, 42, page),
+            "Clear icons (glass): dock and launcher",
+            d.clear_icons,
+            "dock",
+            "clear_icons",
+        );
         let l2 = &self.cfg.launcher;
         slider_row(
             ui,

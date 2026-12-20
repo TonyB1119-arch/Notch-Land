@@ -217,6 +217,78 @@ pub fn set_mono_icons(on: bool) {
     MONO_ICONS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// p569: how lit a text caret is `t` seconds after its text last changed: Apple's caret, measured from the macOS 27
+/// video frame by frame (lit for 0.6 s, out over 0.1 s, off for 0.17 s, back in over 0.13 s, once a second).
+pub fn caret_level(t: f32) -> f32 {
+    let p = t.max(0.0).rem_euclid(1.0);
+    let s = |x: f32| x * x * (3.0 - 2.0 * x);
+    if p < 0.60 {
+        1.0
+    } else if p < 0.70 {
+        1.0 - s((p - 0.60) / 0.10)
+    } else if p < 0.87 {
+        0.0
+    } else {
+        s((p - 0.87) / 0.13)
+    }
+}
+
+/// p569: milliseconds until the caret's light next changes (`t` as in `caret_level`): a frame every 33 ms while it
+/// fades, otherwise nothing until its next fade.
+pub fn caret_wait_ms(t: f32) -> u32 {
+    let p = t.max(0.0).rem_euclid(1.0);
+    let wait = if p < 0.60 {
+        0.60 - p
+    } else if p < 0.70 {
+        0.033
+    } else if p < 0.87 {
+        0.87 - p
+    } else {
+        0.033
+    };
+    ((wait * 1000.0).ceil() as u32 + 1).clamp(10, 1000)
+}
+
+thread_local! {
+    /// p569: each caret's text (as a hash) and when it last changed, by who draws it.
+    static CARETS: RefCell<Vec<(u32, u64, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// p569: seconds since the text by caret `who` last changed (or since `caret_restart`), so the caret stays lit
+/// while typing and only then starts to fade.
+pub fn caret_clock(who: u32, text: &str) -> f32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= text.len() as u64;
+    CARETS.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.iter_mut().find(|e| e.0 == who) {
+            Some(e) => {
+                if e.1 != h {
+                    e.1 = h;
+                    e.2 = Instant::now();
+                }
+                e.2.elapsed().as_secs_f32()
+            }
+            None => {
+                c.push((who, h, Instant::now()));
+                0.0
+            }
+        }
+    })
+}
+
+/// p569: the caret of `who` starts lit again (its box was opened).
+pub fn caret_restart(who: u32) {
+    CARETS.with(|c| {
+        if let Some(e) = c.borrow_mut().iter_mut().find(|e| e.0 == who) {
+            e.2 = Instant::now();
+        }
+    });
+}
+
 pub fn mono_icons() -> bool {
     MONO_ICONS.load(std::sync::atomic::Ordering::Relaxed)
 }

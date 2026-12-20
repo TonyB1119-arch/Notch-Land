@@ -233,8 +233,8 @@ pub struct Hotkeys {
     pub launcher_switch: String,
     /// The app's own Alt+Tab switcher (off: Windows' own Alt+Tab).
     pub custom_switch: bool,
-    /// Swipe three fingers sideways on a precision touchpad to open the window switcher and move through it;
-    /// lifting the fingers opens the chosen window. Turn off Windows' own three-finger gestures first. Needs a restart.
+    /// Three fingers up on a precision touchpad open Mission Control (p569: sideways they no longer open the
+    /// window switcher). Turn off Windows' own three-finger gestures first. Needs a restart.
     pub switch_swipe: bool,
     /// Maximise the window in front (press again to put it back). Caught by a low-level hook, so Win+F works
     /// even though Windows wants it.
@@ -736,7 +736,8 @@ impl Default for LauncherCfg {
             blur_fade_strong: false,
             glass_band: 24.0,
             glass_pull: 1.0,
-            orb_size: 1.4,
+            // p569: Apple's ball is 1.25 times as tall as the bar (measured from the video)
+            orb_size: 1.15,
             orb_y: 0.0,
             ask_siri_menu: false,
             bar_width: 1.0,
@@ -1563,8 +1564,8 @@ launcher_run = "Win+R"
 # The window switcher in place of Alt+Tab: a row of your open windows, each with a picture. Tab or the arrow keys
 # choose, Enter (or letting go of Alt after Tab) opens it. Leave empty to keep the Windows Alt+Tab.
 launcher_switch = "Alt+Tab"
-# Swipe three fingers sideways on a precision touchpad to open that switcher and move through it; lifting the
-# fingers opens the chosen window. Windows' own three-finger gestures must be off for this (Settings >
+# Three fingers up on a precision touchpad open Mission Control (sideways they do nothing in Notch-Land, so
+# Windows' own swipe can have them). Windows' own three-finger gestures must be off for the up swipe (Settings >
 # Bluetooth & devices > Touchpad > Three-finger gestures > Nothing). Needs a restart of Notch-Land.
 switch_swipe = true
 # Maximise the window in front (press again to put it back). Leave empty to turn it off.
@@ -1815,7 +1816,7 @@ blur_fade_strong = false
 glass_band = 24.0
 glass_pull = 1.0
 # Mac 27: how big the Siri orb is (1 = 74 dips, 0.7 - 2.2) and how far down it sits from the bar (dips, -60 - 300)
-orb_size = 1.4
+orb_size = 1.15
 orb_y = 0.0
 # Mac 27: "Ask Siri" in Explorer's right-click menu for files
 ask_siri_menu = false

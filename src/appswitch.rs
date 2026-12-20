@@ -148,13 +148,6 @@ impl AppSwitch {
         }
     }
 
-    /// The fingers left the touchpad (a three-finger swipe): the chosen app opens.
-    pub fn finish(&mut self) {
-        if self.is_open() {
-            self.commit();
-        }
-    }
-
     fn move_by(&mut self, d: i32) {
         let n = self.wins.len() as i32;
         if n > 0 {

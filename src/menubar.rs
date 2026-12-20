@@ -6353,8 +6353,9 @@ fn art_box(p: &mut Painter, r: Rect, rad: f32, note: f32) {
     match cover {
         Some(img) => p.image(&img, r, rad, 1.0),
         None => {
-            p.fill_rounded(r, rad, Color::white(0.14));
-            p.icon(Icon::Music, r.center_square(note), Color::white(0.7));
+            // p569: a plain light squircle
+            let _ = note;
+            p.light_squircle(r, rad);
         }
     }
 }

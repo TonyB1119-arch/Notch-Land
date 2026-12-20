@@ -783,6 +783,18 @@ impl Win {
                 if !down && (want_fast || front) {
                     self.draw(gfx);
                 }
+                // p569: at the usual pace the next frame comes when the caret next fades (one every 33 ms while it does)
+                if !self.fast {
+                    let ms = if front && !down {
+                        let t = crate::ui::caret_clock(2, &self.input).min(self.born.elapsed().as_secs_f32());
+                        crate::ui::caret_wait_ms(t)
+                    } else {
+                        1000
+                    };
+                    unsafe {
+                        SetTimer(Some(self.hwnd), T_BEAT, ms, None);
+                    }
+                }
                 (Some(LRESULT(0)), false)
             }
             // p563: the side list's edge is dragged to size it
@@ -1331,9 +1343,8 @@ impl Win {
         let (lay, side_w, open_k) = (self.lay(), self.side_w, side_ease(self.side_open));
         let peek_k = if self.side_hide { side_ease(self.peek) } else { 0.0 };
         let t = self.born.elapsed().as_secs_f32();
-        // p566: the text cursor blinks evenly, on and off every 0.53 s (it was a 1.1 s pulse drawn every 0.45 s, so it
-        // jumped about)
-        let pulse = if (t / 0.53).floor() as i64 % 2 == 0 { 1.0 } else { 0.0 };
+        // p569: the text cursor fades out and in as Apple's does (lit 0.6 s, out over 0.1 s, off 0.17 s, in over 0.13 s)
+        let pulse = crate::ui::caret_level(crate::ui::caret_clock(2, &self.input).min(t));
         let waiting = self.pending.is_some();
         // (the thinking words' own clock: from when the question went out)
         let wait_t = WAIT_AT.with(|c| {

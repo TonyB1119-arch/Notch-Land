@@ -858,6 +858,7 @@ impl App {
         crate::ui::set_look(&cfg.appearance.look);
         crate::ui::set_glow(cfg.glass.glow, cfg.glass.glow_amount);
         crate::ui::set_mono_icons(cfg.appearance.mono_icons);
+        crate::dock::set_clear_look(cfg.dock.clear_icons);
         crate::ui::set_island(cfg.appearance.island);
         crate::gfx::glass_sky::configure(cfg.appearance.glass_icons, cfg.appearance.animated_icons);
         // the 3D AirPods case is made in the background now, so the first connect or disconnect shows it too
@@ -1058,7 +1059,7 @@ impl App {
             if let Err(e) = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
                 log!("raw input unavailable: {e}");
             }
-            // the touchpad's reports, for the three-finger swipe of the switcher
+            // the touchpad's reports, for three fingers up (Mission Control)
             if self.cfg.hotkeys.switch_swipe && !crate::touchpad::register(self.hwnd.0 as isize) {
                 log!("touchpad swipe unavailable");
             }
@@ -1339,15 +1340,14 @@ impl App {
 
     fn on_raw_input(&mut self, lp: LPARAM) {
         if self.cfg.hotkeys.switch_swipe {
-            // a touchpad report: three fingers sideways steps the switcher, lifting them chooses
+            // a touchpad report: three fingers up opens Mission Control
             let o = crate::touchpad::feed(lp.0);
             if o.hid {
                 if o.up {
                     self.mission_toggle();
                 }
-                if o.steps != 0 || o.end {
-                    self.on_swipe(o.steps, o.end);
-                }
+                // p569: three fingers sideways no longer drive the app's window switcher (as asked)
+                let _ = (o.steps, o.end);
                 return;
             }
         }
@@ -2541,6 +2541,7 @@ impl App {
                 crate::ui::set_look(&self.cfg.appearance.look);
                 crate::ui::set_glow(self.cfg.glass.glow, self.cfg.glass.glow_amount);
                 crate::ui::set_mono_icons(self.cfg.appearance.mono_icons);
+                crate::dock::set_clear_look(self.cfg.dock.clear_icons);
                 crate::ui::set_island(self.cfg.appearance.island);
                 crate::gfx::glass_sky::configure(self.cfg.appearance.glass_icons, self.cfg.appearance.animated_icons);
                 self.dock_apply();
@@ -4923,25 +4924,6 @@ impl App {
         }
     }
 
-    /// A three-finger swipe on the touchpad: the switcher opens and steps (right: on, left: back); lifting the
-    /// fingers opens the window it stopped on (in the Alcove look; the classic launcher only steps).
-    fn on_swipe(&mut self, steps: i32, end: bool) {
-        for _ in 0..steps.unsigned_abs() {
-            self.launcher_switch(steps < 0);
-        }
-        // (in the Alcove look its own switcher opens it; otherwise the launcher's)
-        if end {
-            if let Some(s) = self.appswitch.as_mut() {
-                s.finish();
-            }
-        }
-        if end && !self.alcove_launch("switch-end") {
-            if let Some(l) = self.launcher.as_mut() {
-                l.windows_finish();
-            }
-        }
-    }
-
     /// The Run hotkey (Win+R): the launcher as one Run box, or put it away again.
     fn launcher_run_toggle(&mut self) {
         if self.alcove_launch("run") {
@@ -5542,9 +5524,10 @@ fn draw_slot(ui: &mut Ui, slot: &Slot, sq: Rect, wing: Rect, left: bool, bars: &
             let r = Rect::centered(s.cx(), s.cy(), s.w * k, s.h * (0.94 + 0.06 * k));
             match img {
                 Some(i) => ui.p.image(i, r, s.w * 0.26 * k.max(0.4), 1.0),
+                // p569: a plain light squircle
                 None => {
-                    ui.p.fill_rounded(r, s.w * 0.26 * k.max(0.4), color.lerp(Color::black(1.0), 0.6));
-                    ui.p.icon(Icon::Music, Rect::centered(r.cx(), r.cy(), r.w * 0.55, s.h * 0.55), Color::white(0.95));
+                    let _ = color;
+                    ui.p.light_squircle(r, s.w * 0.26 * k.max(0.4));
                 }
             }
         }

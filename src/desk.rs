@@ -795,7 +795,8 @@ impl Wd {
             return;
         }
         let mut r = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() || !uncovered(self.hwnd, &r) {
+        if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() || !uncovered(self.hwnd, &r, (64.0 * self.scale) as i32)
+        {
             return;
         }
         self.need = false;
@@ -958,8 +959,12 @@ fn glass_tune() -> crate::refract::Tune {
 }
 
 /// Whether nothing but the desktop (or another widget) lies over the card, tested at five points: only then is a
-/// screen copy of what is behind it really the wallpaper.
-fn uncovered(me: HWND, r: &RECT) -> bool {
+/// screen copy of what is behind it really the wallpaper. p569: and no window of another app lies over the card or the
+/// margin `m` its glass bends and blurs in from (one over a corner, or just past the edge, slipped between the points).
+fn uncovered(me: HWND, r: &RECT, m: i32) -> bool {
+    if crate::glasscap::foreign_over([r.left - m, r.top - m, r.right + m, r.bottom + m]) {
+        return false;
+    }
     let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
     [(0.5, 0.5), (0.15, 0.15), (0.85, 0.15), (0.15, 0.85), (0.85, 0.85)].iter().all(|&(fx, fy)| unsafe {
         let top = WindowFromPoint(POINT { x: r.left + (w * fx) as i32, y: r.top + (h * fy) as i32 });
@@ -2439,10 +2444,8 @@ fn music(p: &mut Painter, size: u8, r: Rect) {
             Some(v) => v,
             None => ("Nothing playing".to_string(), String::new(), false),
         };
-    let tile = |p: &mut Painter, t: Rect| {
-        p.fill_rounded(t, t.w * 0.2, Color::white(0.18));
-        p.icon(Icon::Music, t.inset(t.w * 0.26), Color::white(0.95));
-    };
+    // p569: a plain light squircle
+    let tile = |p: &mut Painter, t: Rect| p.light_squircle(t, t.w * 0.22);
     let state = if playing { "Playing" } else { "Paused" };
     match size {
         0 => {

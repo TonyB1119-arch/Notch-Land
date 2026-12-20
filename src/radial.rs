@@ -38,9 +38,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Room around the disc for its shadow (dips).
 const MARGIN: f32 = 28.0;
 const SIDE: f32 = (OUT1 + MARGIN) * 2.0;
-/// Spring of the highlight: stiffness and damping (a little overshoot, settled in about 0.25 s).
+/// Spring of the highlight: stiffness and damping (p569: smooth, as Apple's: no wobble, settled in about 0.25 s).
 const SPRING_K: f32 = 900.0;
-const SPRING_C: f32 = 40.0;
+const SPRING_C: f32 = 52.0;
 /// Keep the pointer in one direction this long (seconds) and that app opens, no click needed.
 const DWELL: f32 = 0.8;
 
@@ -127,10 +127,10 @@ mod geom {
         }
     }
 
-    /// Opening: a little overshoot at the end (0 to 1).
+    /// Opening: a touch past full size at the end (0 to 1; p569: about 1%, calmer).
     pub fn ease_back(t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0) - 1.0;
-        1.0 + 2.15 * t * t * t + 1.15 * t * t
+        1.0 + 1.6 * t * t * t + 0.6 * t * t
     }
 
     pub fn ease_out(t: f32) -> f32 {
@@ -677,8 +677,8 @@ impl Radial {
         };
         let c = SIDE * 0.5;
         let t = self.anim.clamp(0.0, 1.0);
-        // opening: grows from 40% with a little overshoot; closing: shrinks to 75% while it fades
-        let pop = if self.open { 0.4 + 0.6 * ease_back(t) } else { 0.75 + 0.25 * ease_out(t) };
+        // opening: grows from 55% and settles softly (p569: calmer); closing: shrinks to 75% while it fades
+        let pop = if self.open { 0.55 + 0.45 * ease_back(t) } else { 0.75 + 0.25 * ease_out(t) };
         let fade = ease_out((t * 1.8).min(1.0));
         let disc = if self.single { SINGLE1 + 2.0 } else { OUT1 };
         // the slices and pictures appear a moment after the disc

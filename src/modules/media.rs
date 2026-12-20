@@ -663,14 +663,8 @@ impl Module for Media {
         let face = Rect::centered(art.cx(), art.cy(), art_s * k, art_s * (0.93 + 0.07 * k));
         match shown {
             Some(img) => ui.p.image(img, face, art_s * 0.22 * k.max(0.4), 1.0),
-            None => {
-                ui.p.fill_rounded(face, art_s * 0.22 * k.max(0.4), Color::white(0.08));
-                ui.p.icon(
-                    Icon::Music,
-                    Rect::centered(face.cx(), face.cy(), face.w * 0.4, art_s * 0.4),
-                    Color::white(0.55),
-                );
-            }
+            // p569: a plain light squircle
+            None => ui.p.light_squircle(face, art_s * 0.22 * k.max(0.4)),
         }
         if let (Some(b), None) = (&self.badge, flipping) {
             let bs = art_s * 0.3;
