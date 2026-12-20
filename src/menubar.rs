@@ -6212,8 +6212,18 @@ fn dropdown(
         glass_skin_bare(p, panel, MENU_R);
     } else {
         p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
-        // (macOS 27 in dark mode: a dark, fairly solid frosted glass)
-        p.fill_rounded(panel, MENU_R, Color::rgba(0.09, 0.09, 0.10, 0.55));
+        // (macOS 27 in dark mode: a dark frosted glass)
+        // p567: lighter, so the liquid glass under it shows (as the Control Center's: a soft dark, a breath of white at
+        // the top); the words still read on any wallpaper
+        p.fill_rounded(panel, MENU_R, Color::rgba(0.07, 0.07, 0.08, 0.36));
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(panel, MENU_R)) {
+            p.fill_geometry_vgrad(
+                &g,
+                panel.y,
+                panel.bottom(),
+                &[(0.0, Color::white(0.07)), (0.4, Color::white(0.035)), (1.0, Color::white(0.025))],
+            );
+        }
         // (the thick look's rim on the frosted lists too)
         if thick_glass() {
             thick_rim(p, panel, MENU_R);
@@ -6326,9 +6336,9 @@ fn menu_list(
     } else {
         let out = dropdown(p, x, top, w, items, hot, armed);
         glass(lay, out.0, MENU_R);
-        if clear_glass() {
-            lay.menus.push((out.0, MENU_R));
-        }
+        // p567: the lists have the Control Center's liquid glass (the app's own clear blur with rich colour, bending
+        // what is behind at the edge), not only Windows' plain blur
+        lay.menus.push((out.0, MENU_R));
         out
     }
 }

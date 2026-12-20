@@ -3138,6 +3138,14 @@ impl Launcher {
                 }
             }
         }
+        // p567: the two best hits shown on Mac 27's "Show Results"
+        if self.mac27_on() && !self.list_open {
+            for h in self.hits.iter().take(2) {
+                if h.kind.has_icon() {
+                    want.push((h.path.clone(), h.name.clone()));
+                }
+            }
+        }
         if self.list_open && (self.focus == Focus::Subject || self.mac27_on()) {
             for h in self.hits.iter().skip(self.top).take(VIS) {
                 if h.kind.has_icon() {

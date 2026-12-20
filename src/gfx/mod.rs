@@ -662,6 +662,12 @@ impl TextLayout {
 }
 
 #[allow(dead_code)]
+/// p567: a section drawn aside (see `Painter::begin_soft`), to be drawn out of focus.
+pub struct Soft {
+    prev: ID2D1Image,
+    list: ID2D1CommandList,
+}
+
 pub struct Painter<'a> {
     pub dc: ID2D1DeviceContext,
     pub gfx: &'a Gfx,
@@ -744,6 +750,25 @@ impl<'a> Painter<'a> {
         let t = self.local * self.base;
         unsafe { self.dc.SetTransform(&t) }
         prev
+    }
+
+    /// p567: move everything drawn next by (`dx`, `dy`). Returns the previous transform for `pop_local`; it stacks on
+    /// top of any transform set with `set_local`.
+    pub fn push_move(&mut self, dx: f32, dy: f32) -> Matrix3x2 {
+        let prev = self.local;
+        let m = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: dx, M32: dy };
+        self.local = m * prev;
+        let t = self.local * self.base;
+        unsafe { self.dc.SetTransform(&t) }
+        prev
+    }
+
+    /// p567: where `r` (in the units drawn in now) lands in the window's own units (the local transforms applied).
+    pub fn placed(&self, r: Rect) -> Rect {
+        let m = self.local;
+        let (x0, y0) = (r.x * m.M11 + r.y * m.M21 + m.M31, r.x * m.M12 + r.y * m.M22 + m.M32);
+        let (x1, y1) = (r.right() * m.M11 + r.bottom() * m.M21 + m.M31, r.right() * m.M12 + r.bottom() * m.M22 + m.M32);
+        Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
     }
 
     /// Squash everything drawn next vertically around the line `py` (a flap
@@ -2135,6 +2160,58 @@ impl<'a> Painter<'a> {
             self.dc.SetTransform(&m);
         }
         true
+    }
+
+    /// p567: a section drawn aside: what is drawn from here to `end_soft` is kept, to be drawn there out of focus (as
+    /// Apple's windows are for the first and last frames of opening and closing). Only while something moves (a few
+    /// frames): at rest nothing of this runs. None (and nothing changes) while a clip is open or the graphics card says
+    /// no; then it is all drawn sharp, as before.
+    pub fn begin_soft(&mut self) -> Option<Soft> {
+        if !self.clips.borrow().is_empty() {
+            return None;
+        }
+        unsafe {
+            let prev = self.dc.GetTarget().ok()?;
+            let list = self.dc.CreateCommandList().ok()?;
+            self.dc.SetTarget(&list);
+            Some(Soft { prev, list })
+        }
+    }
+
+    /// p567: draws what was set aside since `begin_soft`, blurred by `sigma` (logical px; sharp at 0).
+    pub fn end_soft(&mut self, s: Soft, sigma: f32) {
+        unsafe {
+            self.dc.SetTarget(&s.prev);
+            if s.list.Close().is_err() {
+                let m = self.local * self.base;
+                self.dc.SetTransform(&m);
+                return;
+            }
+            self.dc.SetTransform(&Matrix3x2::identity());
+            let px = sigma * self.scale;
+            let mut done = false;
+            if px > 0.3 {
+                if let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) {
+                    let _ = fx.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &px.to_le_bytes());
+                    fx.SetInput(0, &s.list, true);
+                    if let Ok(out) = fx.GetOutput() {
+                        self.dc.DrawImage(
+                            &out,
+                            None,
+                            None,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                        );
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                self.dc.DrawImage(&s.list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }
+            let m = self.local * self.base;
+            self.dc.SetTransform(&m);
+        }
     }
 
     /// Blurs what has been drawn so far inside the rounded shape `r` (logical units) by `sigma` (logical px), in

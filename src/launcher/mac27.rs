@@ -3558,6 +3558,10 @@ pub(super) struct Spot {
     pk: f32,
     /// p566: whether the results panel is on its closing curve (see `panel_curve`).
     pclose: bool,
+    /// p567: the two best hits on "Show Results", the two before them, and when they changed (for their swap).
+    chip_now: Vec<Hit>,
+    chip_was: Vec<Hit>,
+    chip_at: Instant,
     /// The rows the results panel showed last, kept so that it can leave looking as it was (and whether they
     /// were in sections), and whether they are the ones being drawn right now.
     ghost: Vec<Hit>,
@@ -3664,6 +3668,9 @@ impl Spot {
             tshow: 10.0,
             pk: 1.0,
             pclose: false,
+            chip_now: Vec::new(),
+            chip_was: Vec::new(),
+            chip_at: Instant::now(),
             ghost: Vec::new(),
             ghost_sec: false,
             ghosting: false,
@@ -3994,6 +4001,12 @@ fn bounce(t: f32) -> f32 {
     1.0 - (-6.0 * t).exp() * (8.0 * t).cos()
 }
 
+/// p567: how big the launcher is drawn as it comes and goes (its shape never changes): Apple's barely changes size (it
+/// comes into focus instead), so only a breath of growing in and of shrinking away.
+fn launch_scale(e: f32) -> f32 {
+    0.985 + 0.015 * e
+}
+
 /// 0 to 1, fast at first and then gentle.
 fn glide(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
@@ -4017,18 +4030,34 @@ fn hash_of<T: std::hash::Hash>(t: &T) -> u64 {
     h.finish()
 }
 
-/// p566: the results panel's size (a share of its own, about the middle of its top) and how much of it shows, `pk`
-/// along its way (0 - 1), as Apple's measure (macOS 27's Search or Ask, frame by frame): opening grows out of the bar from
-/// 45 % with a quick ease out (62, 83, 98, 100 % on the video's frames); closing shrinks, speeding up, to about a quarter
-/// as it fades (97, 80, 56, 36 %, then gone).
+/// p567: the results panel's size (a share of its own, about the middle of its top) and how much of it shows, `pk` along
+/// its way (0 - 1), as Apple's measure (macOS 27's Search or Ask, frame by frame, several times over): opening (about a
+/// quarter of a second), it grows evenly from a fifth of its size to all of it in the first 0.15 s, quickly at first (30,
+/// 63, 82, 94, 100 % on the video's frames), while it fades in on an S over the whole time; closing, it shrinks, speeding
+/// up, to about 40 % as it fades (87, 49, 17 %, then gone).
 fn panel_curve(pk: f32, closing: bool) -> (f32, f32) {
     let pk = pk.clamp(0.0, 1.0);
     if closing {
         let u = 1.0 - pk;
-        (1.0 - 0.75 * u.powf(1.5), 1.0 - u.powf(2.5))
+        (1.0 - 0.58 * u.powf(1.6), (u * std::f32::consts::FRAC_PI_2).cos().max(0.0).powf(1.5))
     } else {
-        let q = 1.0 - pk;
-        (0.45 + 0.55 * (1.0 - q * q * q), 1.0 - q.powi(5))
+        let q = (pk * 1.55).min(1.0);
+        let s = 0.2 + 0.8 * (q * std::f32::consts::FRAC_PI_2).sin();
+        (s, 0.06 + 0.94 * pk * pk * (3.0 - 2.0 * pk))
+    }
+}
+
+/// p567: how far below its place the panel is (dips) and how out of focus (dips), on the same way as `panel_curve`:
+/// opening, it slides up the last 8 dips as it grows and stays soft until its last frames (Apple's is sharp only at the
+/// very end); closing, it is soft at once and sinks about 10 dips.
+fn panel_drop(pk: f32, closing: bool) -> (f32, f32) {
+    let pk = pk.clamp(0.0, 1.0);
+    if closing {
+        let u = 1.0 - pk;
+        (10.0 * u.powf(1.6), 3.0 + 6.0 * u)
+    } else {
+        let s = ((pk * 1.55).min(1.0) * std::f32::consts::FRAC_PI_2).sin();
+        (8.0 * (1.0 - s), 5.0 * (1.0 - pk * pk * pk))
     }
 }
 
@@ -4036,10 +4065,11 @@ fn panel_curve(pk: f32, closing: bool) -> (f32, f32) {
 fn panel_turn(pk: f32, was_closing: bool) -> f32 {
     let (s, _) = panel_curve(pk, was_closing);
     if was_closing {
-        let q = (1.0 - ((s - 0.45) / 0.55).clamp(0.0, 1.0)).cbrt();
-        (1.0 - q).clamp(0.0, 1.0)
+        // (onto the opening curve: s = 0.2 + 0.8 sin(1.55 pk 90 degrees))
+        (((s - 0.2) / 0.8).clamp(0.0, 1.0).asin() / std::f32::consts::FRAC_PI_2 / 1.55).clamp(0.0, 1.0)
     } else {
-        let u = ((1.0 - s) / 0.75).clamp(0.0, 1.0).powf(1.0 / 1.5);
+        // (onto the closing curve: s = 1 - 0.58 u^1.6)
+        let u = ((1.0 - s) / 0.58).clamp(0.0, 1.0).powf(1.0 / 1.6);
         (1.0 - u).clamp(0.0, 1.0)
     }
 }
@@ -4943,6 +4973,104 @@ thread_local! {
     static BTN_AT: std::cell::RefCell<Vec<(&'static str, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// p567: how lit each thing under the pointer is (0 - 1), eased in and out, and a few values that glide to where they
+/// belong (a button showing up, a light coming on); one set for each window that uses them. Each is found again from
+/// frame to frame by where it is (in the window's own units).
+#[derive(Default)]
+pub(super) struct Hov {
+    list: Vec<(Rect, f32, bool)>,
+    vals: Vec<(u8, f32, f32)>,
+    at: Option<Instant>,
+    dt: f32,
+}
+
+impl Hov {
+    /// A new frame: how long since the last; what was not drawn in the last one is forgotten.
+    pub(super) fn frame(&mut self) {
+        let now = Instant::now();
+        self.dt = self.at.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.034);
+        self.at = Some(now);
+        self.list.retain(|e| e.2);
+        for e in &mut self.list {
+            e.2 = false;
+        }
+    }
+
+    /// How lit `r` is (0 - 1, eased): it lights over about 0.12 s while the pointer is on it and dims over 0.2 s
+    /// once it has gone.
+    pub(super) fn at(&mut self, p: &Painter, r: Rect) -> f32 {
+        let r = p.placed(r);
+        let on = crate::gfx::pointer().is_some_and(|(x, y)| r.contains(x, y));
+        let dt = self.dt;
+        let (cx, cy) = (r.cx(), r.cy());
+        let mut best: Option<(usize, f32)> = None;
+        for (i, e) in self.list.iter().enumerate() {
+            let d = (e.0.cx() - cx).abs() + (e.0.cy() - cy).abs();
+            if !e.2 && d < 12.0 && best.map_or(true, |b| d < b.1) {
+                best = Some((i, d));
+            }
+        }
+        let i = match best {
+            Some((i, _)) => i,
+            None => {
+                self.list.push((r, 0.0, false));
+                self.list.len() - 1
+            }
+        };
+        let e = &mut self.list[i];
+        e.0 = r;
+        e.2 = true;
+        e.1 = if on { (e.1 + dt / 0.12).min(1.0) } else { (e.1 - dt / 0.20).max(0.0) };
+        let v = e.1;
+        v * v * (3.0 - 2.0 * v)
+    }
+
+    /// A value (`key`) gliding to `to` over `dur` seconds; it starts where it belongs (nothing moves on a first look).
+    pub(super) fn ease(&mut self, key: u8, to: f32, dur: f32) -> f32 {
+        let dt = self.dt;
+        let i = match self.vals.iter().position(|v| v.0 == key) {
+            Some(i) => i,
+            None => {
+                self.vals.push((key, to, to));
+                self.vals.len() - 1
+            }
+        };
+        let v = &mut self.vals[i];
+        v.2 = to;
+        let step = dt / dur.max(0.01);
+        v.1 = if v.1 < to { (v.1 + step).min(to) } else { (v.1 - step).max(to) };
+        v.1
+    }
+
+    /// Something is still lighting up, dimming or gliding.
+    pub(super) fn moving(&self) -> bool {
+        self.list.iter().any(|e| e.1 > 0.0 && e.1 < 1.0) || self.vals.iter().any(|v| (v.1 - v.2).abs() > 1e-4)
+    }
+
+    /// Something drawn last time is lit.
+    pub(super) fn lit(&self) -> bool {
+        self.list.iter().any(|e| e.1 > 0.0)
+    }
+
+    /// The pointer at (x, y) would light or dim something drawn last time (a new picture is wanted).
+    pub(super) fn wants(&self, x: f32, y: f32) -> bool {
+        self.list.iter().any(|e| {
+            let on = e.0.contains(x, y);
+            (on && e.1 < 1.0) || (!on && e.1 > 0.0)
+        })
+    }
+}
+
+thread_local! {
+    /// p567: the launcher's hover lights.
+    static L_HOV: std::cell::RefCell<Hov> = std::cell::RefCell::new(Hov::default());
+}
+
+/// p567: how lit `r` is in the launcher (see `Hov::at`).
+fn lhov(p: &Painter, r: Rect) -> f32 {
+    L_HOV.with(|h| h.borrow_mut().at(p, r))
+}
+
 /// A button did its job just now: its animation starts.
 pub(super) fn btn_fire(id: &'static str) {
     BTN_AT.with(|b| {
@@ -5041,7 +5169,9 @@ fn card_btn(p: &mut Painter, cx: f32, cy: f32, rad: f32) {
     if !p.lens_under(cx, cy, rad, 1.0) {
         p.fill_circle(cx, cy, rad, Color::rgba(0.03, 0.03, 0.035, 0.85));
     }
-    p.fill_circle(cx, cy, rad, Color::white(0.10));
+    // p567: lit a little while the pointer is on it (the Siri panel's buttons; eased in and out)
+    let hk = lhov(p, Rect::centered(cx, cy, rad * 2.0, rad * 2.0));
+    p.fill_circle(cx, cy, rad, Color::white(0.10 + 0.07 * hk));
     dome(p, cx, cy, rad, 1.0);
     glass_shadow(p, cx, cy, rad, 0.16);
 }
@@ -5479,6 +5609,7 @@ impl Launcher {
             || (self.sp.kf - self.sp.ksel as f32).abs() > 0.004
             || (self.sp.tshow - self.sp.tval).abs() > 0.01
             || self.sp.pk < 1.0
+            || self.sp.chip_at.elapsed().as_secs_f32() < 0.3
     }
 
     /// 1 while the "Show Results" button belongs under the pill.
@@ -5650,7 +5781,8 @@ impl Launcher {
             }
             if closing {
                 // closing: it shrinks toward the bar, speeding up, as it fades (about 0.13 s)
-                s.pk = (s.pk - dt / 0.13).max(0.0);
+                // p567: about 0.11 s, as Apple's
+                s.pk = (s.pk - dt / 0.11).max(0.0);
             } else {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
@@ -5660,7 +5792,8 @@ impl Launcher {
                     s.ghost.clear();
                 }
                 // opening: it grows out of the bar from 45 % with a quick ease out (about 0.15 s)
-                s.pk = (s.pk + dt / 0.15).min(1.0);
+                // p567: about a quarter of a second, as Apple's (its full size in the first 0.15 s)
+                s.pk = (s.pk + dt / 0.24).min(1.0);
             }
             let keep = s.sh;
             // the results panel is a spring: it overshoots a little when it opens and settles
@@ -7784,6 +7917,26 @@ impl Launcher {
                 t * t * (3.0 - 2.0 * t)
             }
         };
+        // p567: as Apple's: the launcher comes into focus as it fades in (soft for about its first 40 ms) and goes out of
+        // focus as it fades away; sharp the rest of the time (nothing of this runs while it is still)
+        let lsig = if !self.cfg.animate {
+            0.0
+        } else if self.open {
+            let u = (1.0 - self.anim.clamp(0.0, 1.0) / 0.42).max(0.0);
+            7.0 * u * u
+        } else {
+            3.0 + 9.0 * (1.0 - self.anim.clamp(0.0, 1.0))
+        };
+        // p567: the two best hits shown on "Show Results" (and when they last changed, for their swap)
+        {
+            let same = self.hits.len().min(2) == self.sp.chip_now.len()
+                && self.hits.iter().zip(&self.sp.chip_now).all(|(a, b)| a.path == b.path);
+            if !same {
+                let now2: Vec<Hit> = self.hits.iter().take(2).cloned().collect();
+                self.sp.chip_was = std::mem::replace(&mut self.sp.chip_now, now2);
+                self.sp.chip_at = Instant::now();
+            }
+        }
         let cx = W * 0.5;
         self.sp_region();
 
@@ -7828,6 +7981,9 @@ impl Launcher {
         // (the same curve both ways, so a panel that opens again while it closes turns round without a jump)
         // p566: its size and how much of it shows, as Apple's measure (see `panel_curve`)
         let (pgrow, pv) = panel_curve(self.sp.pk, self.sp.pclose);
+        // p567: how far below its place it is, and how out of focus (only while it moves)
+        let (pdy, psig) = panel_drop(self.sp.pk, self.sp.pclose);
+        let (pdy, psig) = if self.sp.pk < 1.0 && self.cfg.animate { (pdy, psig) } else { (0.0, 0.0) };
         // the whole launcher scales about the middle of the pill while it opens and closes
         let (ox, oy) = (cx, top_y() + PH * 0.5);
         let sbar = self.cfg.blur_bar + (self.cfg.blur_card - self.cfg.blur_bar) * card_t;
@@ -7862,9 +8018,9 @@ impl Launcher {
             let near = |r: Rect, x: f32, y: f32| r.w > 0.0 && (r.cx() - x).abs() < 2.5 && (r.cy() - y).abs() < 2.5;
             match self.sp.phase {
                 Phase::Find if self.sp.a_find >= 0.995 && orb_raw < 0.001 && self.sp.voice.is_none() => {
-                    let chip = Rect::new(cx - 54.0, shape.bottom() + 10.0, 108.0, 28.0);
+                    let chip = Rect::new(cx - 68.0, shape.bottom() + 8.0, 136.0, 30.0);
                     if self.sp.ck >= 0.995 && near(last.chip, chip.cx(), chip.cy()) {
-                        lens.push((chip, 14.0, false));
+                        lens.push((chip, 15.0, false));
                     }
                 }
                 Phase::Siri
@@ -7882,7 +8038,9 @@ impl Launcher {
             }
         }
         let (lens_k, lens_moving) = lens_step(!lens.is_empty());
-        if lens_moving || btn_moving() {
+        // p567: a new frame for the hover lights; frames come quickly while one eases
+        L_HOV.with(|h| h.borrow_mut().frame());
+        if lens_moving || btn_moving() || L_HOV.with(|h| h.borrow().moving()) {
             self.kick();
         }
         LENS.with(|l| {
@@ -7903,10 +8061,10 @@ impl Launcher {
             // the blur itself stays the normal live blur at full strength (it only fades out near the slider's zero);
             // the sliders set how dark and frosted the glass over it is
             // the blur sits exactly under what is drawn: the same scale as the drawing, about the same points
-            let os = if self.open { 0.96 + 0.04 * e } else { 0.98 + 0.02 * e };
+            let os = launch_scale(e);
             let mut glass = vec![(map(scale_about(shape, os, ox, oy)), shape_r * os * sc, e)];
             if lh > 8.0 {
-                let pr_s = scale_about(scale_about(pr, pgrow, pr.cx(), pr.y + 6.0), os, ox, oy);
+                let pr_s = scale_about(scale_about(pr, pgrow, pr.cx(), pr.y + 6.0).translate(0.0, pdy), os, ox, oy);
                 glass.push((map(pr_s), pan_r * pgrow * os * sc, e * pv));
             }
             // the Siri orb is a glass ball: it shows what is behind it upside down
@@ -7959,7 +8117,7 @@ impl Launcher {
         } else {
             self.host.set_glass(&[]);
         }
-        let open_s = if self.open { 0.96 + 0.04 * e } else { 0.98 + 0.02 * e };
+        let open_s = launch_scale(e);
         // while the shape changes, what is leaving fades out first and what is arriving fades in after it: two
         // layouts are never on screen together (that is what jumbled the words)
         let seq = |a: f32| {
@@ -8094,6 +8252,7 @@ impl Launcher {
                 };
                 crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / sc - ex(), pt.y as f32 / sc)));
             }
+            let soft_all = if lsig > 0.25 { p.begin_soft() } else { None };
             let prev = p.push_scale(open_s, ox, oy);
             let g_img = self.blur_img.as_ref().filter(|_| self.cfg.glass);
             let g_whole = Rect::new(-ex(), 0.0, self.win_px.2 as f32 / sc, self.win_px.3 as f32 / sc);
@@ -8103,15 +8262,13 @@ impl Launcher {
             // -- the results, dropped out of the pill ------------------------------------------------------
             if lh > 8.0 && panel != Panel::None {
                 let base_outer = base;
-                let closing = panel_now == Panel::None;
                 // the same curve as its blur (worked out above)
                 let base = base * pv;
-                // opening swells out of the pill; closing tucks back up into it
-                let pscale = if closing {
-                    p.push_scale(pgrow, pr.cx(), pr.y + 6.0)
-                } else {
-                    p.push_scale(pgrow, pr.cx(), pr.y + 6.0)
-                };
+                // p567: it grows evenly about the middle of its top and slides the last few dips into place (as Apple's),
+                // out of focus while it moves
+                let soft_pan = if psig > 0.25 { p.begin_soft() } else { None };
+                let pscale = p.push_move(0.0, pdy);
+                p.push_scale(pgrow, pr.cx(), pr.y + 6.0);
                 soft_shadow(&mut p, pr, pan_r, self.cfg.glass_shadow, light_bg, None);
                 pane(&mut p, g_img, g_whole, g_native, pr, pan_r, 0.06);
                 // black under the pill, clearing toward the bottom: the panel comes out of the pill and blurs
@@ -8387,6 +8544,9 @@ impl Launcher {
                 // (p554: no edge round the results, as in macOS 27)
 
                 p.pop_local(pscale);
+                if let Some(s) = soft_pan {
+                    p.end_soft(s, psig);
+                }
                 p.alpha = base_outer;
             }
 
@@ -8680,21 +8840,60 @@ impl Launcher {
                     }
                 }
                 // "Show Results" hangs under the pill while the results are not dropped
+                // p567: as macOS 27's: the two best hits' icons at its left (the second peeking out behind the first), then
+                // the words; when the best hits change, the old icons shrink away and the new ones pop in (one that only
+                // changed places slides there)
                 if panel == Panel::None && !self.query.trim().is_empty() && !self.hits.is_empty() && self.sp.ck > 0.01 {
                     let k = glide(self.sp.ck);
-                    let c = Rect::new(cx - 54.0, shape.bottom() + 10.0 - 8.0 * (1.0 - k), 108.0, 28.0);
+                    let c = Rect::new(cx - 68.0, shape.bottom() + 8.0 - 8.0 * (1.0 - k), 136.0, 30.0);
                     p.alpha = base * a_find * k;
                     let lk = lens_at(c.cx(), c.cy());
                     p.fill_rounded(
                         grow(c, 0.94 + 0.06 * pop(self.sp.ck)),
-                        14.0,
+                        15.0,
                         Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk),
                     );
                     if lk > 0.01 {
-                        lit_rim(&mut p, c, 14.0, lk);
+                        lit_rim(&mut p, c, 15.0, lk);
                     }
-                    rim(&mut p, c, 14.0, 1.0);
-                    p.text("Show Results", c, &TextStyle::new(12.0, Color::white(0.80)).center());
+                    rim(&mut p, c, 15.0, 1.0);
+                    let sw = (self.sp.chip_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+                    let ic = 18.0;
+                    let slot = |i: usize| c.x + 9.0 + ic * 0.5 + i as f32 * ic * 0.62;
+                    let n = self.sp.chip_now.len().min(2);
+                    let room = if n == 0 { 6.0 } else { 9.0 + ic + (n as f32 - 1.0) * ic * 0.62 };
+                    let a0 = p.alpha;
+                    // the ones leaving (not among the new two) shrink and fade where they were
+                    if sw < 1.0 {
+                        for (j, h) in self.sp.chip_was.iter().enumerate().take(2).rev() {
+                            if self.sp.chip_now.iter().any(|q| q.path == h.path) {
+                                continue;
+                            }
+                            let u = (sw / 0.6).min(1.0);
+                            p.alpha = a0 * (1.0 - u);
+                            let r = Rect::centered(slot(j), c.cy(), ic, ic);
+                            glyph(&mut p, grow(r, 1.0 - 0.4 * u), h, pick_img(&self.icons, h));
+                        }
+                    }
+                    // the new ones: the second (behind) first
+                    for (i, h) in self.sp.chip_now.iter().enumerate().take(2).rev() {
+                        let from = self.sp.chip_was.iter().take(2).position(|q| q.path == h.path);
+                        let (x, s, a) = match from {
+                            Some(j) => (slot(j) + (slot(i) - slot(j)) * glide(sw), 1.0, 1.0),
+                            None => {
+                                let u = ((sw - 0.15) / 0.85).clamp(0.0, 1.0);
+                                (slot(i), 0.5 + 0.5 * pop(u), (u / 0.4).min(1.0))
+                            }
+                        };
+                        if a <= 0.01 {
+                            continue;
+                        }
+                        p.alpha = a0 * a;
+                        glyph(&mut p, Rect::centered(x, c.cy(), ic * s, ic * s), h, pick_img(&self.icons, h));
+                    }
+                    p.alpha = a0;
+                    let tr = Rect::new(c.x + room, c.y, c.w - room - 6.0, c.h);
+                    p.text("Show Results", tr, &TextStyle::new(12.5, Color::white(0.74)).center());
                     p.alpha = base * a_find;
                     if k > 0.5 {
                         hot.chip = c;
@@ -9126,7 +9325,9 @@ impl Launcher {
                         let ca = btn_age("copy");
                         let tick = (ca / 0.18).clamp(0.0, 1.0) * (1.0 - ((ca - 1.1) / 0.3).clamp(0.0, 1.0));
                         let cs = btn_press(ca);
-                        p.icon(Icon::Copy, grow(cp, cs), Color::white(0.55 * (1.0 - tick)));
+                        // p567: brighter while the pointer is on it
+                        let chk = lhov(&p, cp.expand(6.0));
+                        p.icon(Icon::Copy, grow(cp, cs), Color::white((0.55 + 0.35 * chk) * (1.0 - tick)));
                         if tick > 0.01 {
                             p.icon(
                                 Icon::Check,
@@ -9143,7 +9344,8 @@ impl Launcher {
                             0.0
                         };
                         let prev = p.push_rotate(turn, ag.cx(), ag.cy());
-                        p.icon(Icon::Refresh, grow(ag, btn_press(aa)), Color::white(0.55));
+                        let ahk = lhov(&p, ag.expand(6.0));
+                        p.icon(Icon::Refresh, grow(ag, btn_press(aa)), Color::white(0.55 + 0.35 * ahk));
                         p.pop_local(prev);
                         hot.copy = cp.expand(6.0);
                         hot.again = ag.expand(6.0);
@@ -9372,6 +9574,9 @@ impl Launcher {
             }
             p.alpha = base;
             p.pop_local(prev);
+            if let Some(s) = soft_all {
+                p.end_soft(s, lsig);
+            }
         }
         if let Err(err) = self.host.end_draw() {
             crate::log!("launcher: end_draw failed: {err}");

@@ -801,7 +801,10 @@ impl Win {
             WM_MOUSEMOVE if !self.split => {
                 let (x, y) = self.pt(lp);
                 self.track_leave();
-                if self.lights_hover(x, y) {
+                // p567: (and whenever a hover light would come on or go)
+                let lit = self.lights_hover(x, y);
+                if lit || S_HOV.with(|h| h.borrow().wants(x, y)) {
+                    self.beat();
                     self.draw(gfx);
                 }
                 (None, false)
@@ -831,6 +834,11 @@ impl Win {
                 }
                 let on = self.near_div(x, y);
                 let lit = self.lights_hover(x, y);
+                // p567: (and whenever a hover light would come on or go)
+                let lit = lit || S_HOV.with(|h| h.borrow().wants(x, y));
+                if lit {
+                    self.beat();
+                }
                 let mut redraw = on != self.div_hot || lit;
                 self.div_hot = on;
                 // put away, the side list peeks in over the chat while the pointer is at the window's left edge, and goes
@@ -852,6 +860,11 @@ impl Win {
                 self.tracking = false;
                 let mut redraw = std::mem::replace(&mut self.div_hot, false);
                 redraw |= std::mem::replace(&mut self.lights_on, false);
+                // p567: what was lit dims away
+                if S_HOV.with(|h| h.borrow().lit()) {
+                    self.beat();
+                    redraw = true;
+                }
                 if self.peek_on && !self.side_drag {
                     self.peek_on = false;
                     self.kick();
@@ -911,6 +924,10 @@ impl Win {
         // (and the round buttons turning into lenses, or doing their little animations)
         let lens_in = S_LENS_K.with(|c| c.get().0 < 1.0) && S_LENS.with(|l| !l.borrow().is_empty());
         let wiping = wiping || lens_in || super::btn_moving() || self.side_moving();
+        // p567: and the hover lights easing, or the tick of a copy popping in and going
+        let wiping = wiping
+            || S_HOV.with(|h| h.borrow().moving())
+            || self.copied.is_some_and(|(_, at)| at.elapsed().as_secs_f32() < 1.5);
         let loading = self.turns.last().is_some_and(|t| super::pic_tags(&t.a).iter().any(|g| super::pic_loading(g)));
         wiping || loading
     }
@@ -924,6 +941,16 @@ impl Win {
     /// How tall the bottom is: the box, and the chips over it when there are files.
     fn foot(&self) -> f32 {
         FOOT + if self.atts.is_empty() { 0.0 } else { CHIPS }
+    }
+
+    /// p567: frames come quickly for a moment (a hover light is easing in or out).
+    fn beat(&mut self) {
+        if !self.fast {
+            self.fast = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), T_BEAT, 33, None);
+            }
+        }
     }
 
     /// p566: Windows says when the pointer leaves the window (asked once, until it has).
@@ -944,7 +971,7 @@ impl Win {
 
     /// p566: the pointer over the three window lights (their signs show). True when that changed.
     fn lights_hover(&mut self, x: f32, y: f32) -> bool {
-        let on = Rect::new(LIGHTS_X - 9.0, 19.0, 58.0, 22.0).contains(x, y);
+        let on = lights_area().contains(x, y);
         on != std::mem::replace(&mut self.lights_on, on)
     }
 
@@ -1292,6 +1319,13 @@ impl Win {
             }
         };
         let (w, h, sc) = (self.w, self.h, self.scale);
+        // p567: where the pointer is (the hover lights ease in and out with it), and a new frame for them
+        {
+            let mut pt = POINT::default();
+            let ok = unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(self.hwnd, &mut pt).as_bool() };
+            crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / sc, pt.y as f32 / sc)));
+            S_HOV.with(|h| h.borrow_mut().frame());
+        }
         // p563: the side list's slides, and where it is
         self.step_side();
         let (lay, side_w, open_k) = (self.lay(), self.side_w, side_ease(self.side_open));
@@ -1506,6 +1540,11 @@ impl Win {
                                 let c = &list[*i];
                                 let open = c.id == self.chat_id && !self.turns.is_empty();
                                 p.fill_rounded(r, 26.0, Color::rgba(0.17, 0.17, 0.17, 0.97));
+                                // p567: a little lighter while the pointer is on it
+                                let rk = shov(&p, r);
+                                if rk > 0.001 {
+                                    p.fill_rounded(r, 26.0, Color::white(0.04 * rk));
+                                }
                                 super::rim(&mut p, r, 26.0, 0.5);
                                 if open {
                                     p.stroke_rounded(r.inset(1.0), 25.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
@@ -1525,7 +1564,7 @@ impl Win {
                                 }
                                 p.pop_clip();
                                 let del = Rect::centered(r.right() - 20.0, r.y + 21.0, 24.0, 24.0);
-                                p.icon(Icon::Trash, del.inset(6.0), Color::white(0.28));
+                                p.icon(Icon::Trash, del.inset(6.0), Color::white(0.28 + 0.5 * shov(&p, del)));
                                 hot.dels.push((del.expand(2.0), *i));
                                 hot.rows.push((r, *i));
                             }
@@ -1591,8 +1630,13 @@ impl Win {
                     p.icon(Icon::Edit, grow_r(nb.inset(14.0), super::btn_press(na)), white);
                     p.pop_local(prev);
                     hot.compose = Some(nb.expand(3.0));
-                    if self.search {
-                        let fr = Rect::new(sb.right() + 10.0, sb.y, nb.x - 10.0 - (sb.right() + 10.0), 48.0);
+                    // p567: the search field opens out from the search button (and folds back), it does not just appear
+                    let sk = S_HOV.with(|h| h.borrow_mut().ease(2, if self.search { 1.0 } else { 0.0 }, 0.2));
+                    let a_srch = p.alpha;
+                    if sk > 0.001 {
+                        p.alpha = a_srch * sk.min(1.0);
+                        let full = nb.x - 10.0 - (sb.right() + 10.0);
+                        let fr = Rect::new(sb.right() + 10.0, sb.y, full * (0.55 + 0.45 * super::glide(sk)), 48.0);
                         p.fill_rounded(fr, 24.0, Color::rgba(0.20, 0.20, 0.22, 0.80));
                         super::rim(&mut p, fr, 24.0, 0.55);
                         let ir = Rect::new(fr.x + 18.0, fr.y, fr.w - 36.0, fr.h);
@@ -1606,6 +1650,7 @@ impl Win {
                             p.text(&s, ir, &st);
                             super::caret(&mut p, ir.x + qw.min(ir.w) + 1.5, fr.cy(), 20.0, pulse);
                         }
+                        p.alpha = a_srch;
                     }
                 } else {
                     // -- the chat: what was asked in grey bubbles at the right, the answers as plain text ---------
@@ -1714,12 +1759,18 @@ impl Win {
                                 // p566: in a faint capsule that starts where the answer's words do (as macOS 27
                                 // has it; it was cut off at the left), and a tick for a moment once it is copied
                                 let cap = Rect::new(area.x, y + 2.0, 42.0, 30.0);
-                                p.fill_rounded(cap, 15.0, Color::white(0.04));
+                                // p567: lit while the pointer is on it; once copied, the tick pops in
+                                let ck = shov(&p, cap);
+                                p.fill_rounded(cap, 15.0, Color::white(0.04 + 0.06 * ck));
                                 let cp = Rect::centered(cap.cx(), cap.cy(), 18.0, 18.0);
-                                let done =
-                                    self.copied.is_some_and(|(ci, at)| ci == i && at.elapsed().as_secs_f32() < 1.4);
-                                let (ic, ia) = if done { (Icon::Check, 0.85) } else { (Icon::Copy, 0.62) };
-                                p.icon(ic, cp, Color::white(ia));
+                                let age = self
+                                    .copied
+                                    .filter(|(ci, _)| *ci == i)
+                                    .map_or(9.0, |(_, at)| at.elapsed().as_secs_f32());
+                                let done = age < 1.4;
+                                let (ic, ia) = if done { (Icon::Check, 0.85) } else { (Icon::Copy, 0.62 + 0.3 * ck) };
+                                let pk = if done { 0.6 + 0.4 * super::pop((age / 0.2).min(1.0)) } else { 1.0 };
+                                p.icon(ic, grow_r(cp, pk), Color::white(ia));
                                 hot.copies.push((cap.expand(2.0), i));
                                 y += 34.0;
                             }
@@ -1759,6 +1810,11 @@ impl Win {
                     let sroom = if self.cfg.see_screen { 36.0 } else { 0.0 };
                     let ir = Rect::new(inp.x + 50.0, inp.y, inp.w - 50.0 - 60.0 - sroom, inp.h);
                     let plus = Rect::centered(inp.x + 26.0, inp.cy(), 30.0, 30.0);
+                    // p567: a soft round light behind it while the pointer is on it
+                    let pk = shov(&p, plus);
+                    if pk > 0.001 {
+                        p.fill_circle(plus.cx(), plus.cy(), 15.0, Color::white(0.09 * pk));
+                    }
                     p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.94));
                     hot.plus = Some(plus.expand(4.0));
                     // the files that go with the next question
@@ -1784,7 +1840,7 @@ impl Win {
                             &TextStyle::new(12.0, Color::white(0.9)),
                         );
                         let xr = Rect::centered(chip.right() - 15.0, chip.cy(), 16.0, 16.0);
-                        p.fill_circle(xr.cx(), xr.cy(), 8.0, Color::white(0.16));
+                        p.fill_circle(xr.cx(), xr.cy(), 8.0, Color::white(0.16 + 0.14 * shov(&p, xr)));
                         p.icon(Icon::Close, xr.inset(4.5), Color::white(0.82));
                         hot.chips.push(xr.expand(4.0));
                         cx0 += chip.w + 8.0;
@@ -1814,10 +1870,21 @@ impl Win {
                     let sbr = Rect::centered(inp.right() - 28.0, inp.cy(), 34.0, 34.0);
                     let ready = (!self.input.trim().is_empty() || !self.atts.is_empty()) && !waiting;
                     // (nothing behind the arrow until there is something to send: then Apple's white circle)
-                    if ready {
-                        p.fill_circle(sbr.cx(), sbr.cy(), 15.0, Color::white(0.95));
+                    // p567: the white circle grows in (a small spring) as there is something to send, and goes again; the
+                    // arrow turns dark with it
+                    let rk = S_HOV.with(|h| h.borrow_mut().ease(1, if ready { 1.0 } else { 0.0 }, 0.16));
+                    if rk > 0.001 {
+                        p.fill_circle(
+                            sbr.cx(),
+                            sbr.cy(),
+                            15.0 * (0.55 + 0.45 * super::pop(rk)),
+                            Color::white(0.95 * rk.min(1.0)),
+                        );
                     }
-                    let ink = if ready { Color::rgba(0.0, 0.0, 0.0, 0.95) } else { Color::white(0.50) };
+                    let ink = {
+                        let l = 1.0 - rk.clamp(0.0, 1.0);
+                        Color::rgba(l, l, l, 0.50 + 0.45 * rk.clamp(0.0, 1.0))
+                    };
                     let (ax, ay) = (sbr.cx(), sbr.cy());
                     p.line(ax, ay + 6.5, ax, ay - 6.0, 2.2, ink);
                     p.line(ax, ay - 6.5, ax - 5.5, ay - 1.0, 2.2, ink);
@@ -1948,11 +2015,14 @@ impl Win {
                 // p566: close, minimise and zoom: the three window lights at the top left, as macOS (no x at the right)
                 let flip = crate::gfx::grey_flip();
                 crate::gfx::set_grey_flip(false);
-                traffic_lights(&mut p, LIGHTS_X, 30.0, self.lights_on, self.active, apps_light());
+                // p567: the signs fade in and out with the pointer; the colour comes and goes softly
+                let lhk = shov(&p, lights_area());
+                let lak = S_HOV.with(|h| h.borrow_mut().ease(3, if self.active { 1.0 } else { 0.0 }, 0.2));
+                traffic_lights(&mut p, LIGHTS_X, 30.0, lhk, lak, apps_light());
                 crate::gfx::set_grey_flip(flip);
-                hot.close = Some(Rect::centered(LIGHTS_X, 30.0, 19.0, 22.0));
-                hot.min = Some(Rect::centered(LIGHTS_X + 20.0, 30.0, 19.0, 22.0));
-                hot.zoom = Some(Rect::centered(LIGHTS_X + 40.0, 30.0, 19.0, 22.0));
+                hot.close = Some(Rect::centered(LIGHTS_X, 30.0, LIGHTS_GAP - 1.0, 24.0));
+                hot.min = Some(Rect::centered(LIGHTS_X + LIGHTS_GAP, 30.0, LIGHTS_GAP - 1.0, 24.0));
+                hot.zoom = Some(Rect::centered(LIGHTS_X + 2.0 * LIGHTS_GAP, 30.0, LIGHTS_GAP - 1.0, 24.0));
                 if rounded {
                     p.pop_round_clip();
                 }
@@ -2092,7 +2162,8 @@ fn side_panel(
             continue;
         }
         let c = &side[*i];
-        p.fill_rounded(r, 22.0, Color::white(0.075));
+        // p567: a little lighter while the pointer is on it
+        p.fill_rounded(r, 22.0, Color::white(0.075 + 0.04 * shov(p, r)));
         super::rim(p, r, 22.0, 0.4);
         if c.id == open_id {
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
@@ -2126,7 +2197,7 @@ fn side_panel(
             }
         }
         let del = Rect::centered(r.right() - 17.0, r.y + 18.0, 22.0, 22.0);
-        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28));
+        p.icon(Icon::Trash, del.inset(5.5), Color::white(0.28 + 0.5 * shov(p, del)));
         hot.side_dels.push((del.expand(2.0), *i));
         hot.side_rows.push((r, *i));
     }
@@ -2311,9 +2382,24 @@ fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
         (false, true) => Color::white(0.20),
     };
     p.fill_circle(cx, cy, rad, tint);
+    // p567: lit a little while the pointer is on it (eased in and out)
+    let hk = shov(p, r);
+    if hk > 0.001 {
+        p.fill_circle(cx, cy, rad, if light { Color::black(0.045 * hk) } else { Color::white(0.075 * hk) });
+    }
     super::glass_ring(p, cx, cy, rad, 1.0, light);
     super::glass_shadow(p, cx, cy, rad, if light { 0.04 } else { 0.16 });
     crate::gfx::set_grey_flip(light);
+}
+
+thread_local! {
+    /// p567: the Siri window's hover lights (see `Hov`).
+    static S_HOV: RefCell<super::Hov> = RefCell::new(super::Hov::default());
+}
+
+/// p567: how lit `r` is in the Siri window (see `Hov::at`).
+fn shov(p: &Painter, r: Rect) -> f32 {
+    S_HOV.with(|h| h.borrow_mut().at(p, r))
 }
 
 thread_local! {
@@ -2368,44 +2454,61 @@ fn chevron_left(p: &mut Painter, cx: f32, cy: f32, c: Color) {
 /// are from the top, as in Apple's Siri app.
 const LIGHTS_X: f32 = 30.0;
 
-/// p566: the window's three lights as macOS draws them (Apple's Siri app, measured: 12 across, 20 apart): close,
-/// minimise and zoom, each with a slightly deeper edge. Their signs show while the pointer is over them; behind other
-/// windows they turn grey.
-fn traffic_lights(p: &mut Painter, x0: f32, cy: f32, hover: bool, active: bool, light: bool) {
-    const FILL: [(f32, f32, f32); 3] = [(1.0, 0.373, 0.341), (0.996, 0.737, 0.180), (0.157, 0.784, 0.251)];
-    const EDGE: [(f32, f32, f32); 3] = [(0.886, 0.275, 0.247), (0.882, 0.631, 0.086), (0.071, 0.675, 0.157)];
+/// p566: the window's three lights as macOS draws them: close, minimise and zoom. Their signs show while the pointer is
+/// over them; behind other windows they turn grey.
+/// p567: a touch bigger (14 across, 22 apart; Apple's are 13 and 20), each lit from above as Apple's are (measured on the
+/// video: deeper and richer at the top, lighter toward the bottom) with a fine darker edge. `hk`: how far the signs
+/// show (they fade in and out with the pointer); `ak`: how much colour there is (it comes and goes softly as the window
+/// is brought forward or left).
+fn traffic_lights(p: &mut Painter, x0: f32, cy: f32, hk: f32, ak: f32, light: bool) {
+    // (top, middle, bottom and edge, out of 255: red, yellow, green, from Apple's frames)
+    const TOP: [(f32, f32, f32); 3] = [(238.0, 80.0, 93.0), (240.0, 180.0, 45.0), (96.0, 222.0, 47.0)];
+    const MID: [(f32, f32, f32); 3] = [(238.0, 93.0, 99.0), (248.0, 191.0, 51.0), (122.0, 223.0, 82.0)];
+    const BOT: [(f32, f32, f32); 3] = [(237.0, 114.0, 118.0), (247.0, 209.0, 69.0), (145.0, 224.0, 107.0)];
+    const EDGE: [(f32, f32, f32); 3] = [(150.0, 38.0, 46.0), (150.0, 95.0, 10.0), (60.0, 115.0, 35.0)];
     const INK: [(f32, f32, f32); 3] = [(0.302, 0.0, 0.0), (0.600, 0.341, 0.0), (0.0, 0.396, 0.0)];
+    let on = ak.max(hk).clamp(0.0, 1.0);
+    // (grey behind other windows: a little lighter toward the bottom, too)
+    let (g0, g1) = if light { (0.85, 0.89) } else { (0.28, 0.33) };
+    let mix = |c: (f32, f32, f32), g: f32, a: f32| {
+        Color::rgba(g + (c.0 / 255.0 - g) * on, g + (c.1 / 255.0 - g) * on, g + (c.2 / 255.0 - g) * on, a)
+    };
+    // (their colours are their own: greys are not turned round for them in light mode)
+    let flip = crate::gfx::grey_flip();
+    crate::gfx::set_grey_flip(false);
     for i in 0..3 {
-        let cx = x0 + i as f32 * 20.0;
-        let (f, e) = if active || hover {
-            (FILL[i], EDGE[i])
-        } else if light {
-            ((0.867, 0.867, 0.863), (0.804, 0.800, 0.808))
-        } else {
-            ((0.306, 0.306, 0.314), (0.255, 0.255, 0.263))
-        };
-        p.fill_circle(cx, cy, 6.0, Color::rgba(e.0, e.1, e.2, 1.0));
-        p.fill_circle(cx, cy, 5.5, Color::rgba(f.0, f.1, f.2, 1.0));
-        if !hover {
+        let cx = x0 + i as f32 * LIGHTS_GAP;
+        if let Some(g) = p.path(|b| b.circle(cx, cy, LIGHTS_R, true)) {
+            p.fill_geometry_vgrad(
+                &g,
+                cy - LIGHTS_R,
+                cy + LIGHTS_R,
+                &[(0.0, mix(TOP[i], g0, 1.0)), (0.5, mix(MID[i], (g0 + g1) * 0.5, 1.0)), (1.0, mix(BOT[i], g1, 1.0))],
+            );
+        }
+        p.stroke_circle(cx, cy, LIGHTS_R - 0.35, 0.7, mix(EDGE[i], if light { 0.72 } else { 0.20 }, 0.55));
+        if hk <= 0.01 {
             continue;
         }
-        let ink = Color::rgba(INK[i].0, INK[i].1, INK[i].2, 0.9);
+        let ink = Color::rgba(INK[i].0, INK[i].1, INK[i].2, 0.9 * hk);
+        // (the signs grow in a touch as they show)
+        let s = LIGHTS_R / 6.0 * (0.85 + 0.15 * hk);
         match i {
             0 => {
-                p.line(cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3, 1.1, ink);
-                p.line(cx - 2.3, cy + 2.3, cx + 2.3, cy - 2.3, 1.1, ink);
+                p.line(cx - 2.3 * s, cy - 2.3 * s, cx + 2.3 * s, cy + 2.3 * s, 1.15, ink);
+                p.line(cx - 2.3 * s, cy + 2.3 * s, cx + 2.3 * s, cy - 2.3 * s, 1.15, ink);
             }
-            1 => p.line(cx - 3.0, cy, cx + 3.0, cy, 1.2, ink),
+            1 => p.line(cx - 3.0 * s, cy, cx + 3.0 * s, cy, 1.25, ink),
             _ => {
                 // the two arrows of zoom, pointing out to opposite corners
                 if let Some(g) = p.path(|b| {
-                    b.move_to(cx - 3.0, cy - 3.0);
-                    b.line_to(cx + 1.4, cy - 3.0);
-                    b.line_to(cx - 3.0, cy + 1.4);
+                    b.move_to(cx - 3.0 * s, cy - 3.0 * s);
+                    b.line_to(cx + 1.4 * s, cy - 3.0 * s);
+                    b.line_to(cx - 3.0 * s, cy + 1.4 * s);
                     b.close();
-                    b.move_to(cx + 3.0, cy + 3.0);
-                    b.line_to(cx - 1.4, cy + 3.0);
-                    b.line_to(cx + 3.0, cy - 1.4);
+                    b.move_to(cx + 3.0 * s, cy + 3.0 * s);
+                    b.line_to(cx - 1.4 * s, cy + 3.0 * s);
+                    b.line_to(cx + 3.0 * s, cy - 1.4 * s);
                     b.close();
                 }) {
                     p.fill_geometry(&g, ink);
@@ -2413,6 +2516,21 @@ fn traffic_lights(p: &mut Painter, x0: f32, cy: f32, hover: bool, active: bool, 
             }
         }
     }
+    crate::gfx::set_grey_flip(flip);
+}
+
+/// p567: how big the lights are (their radius) and how far apart.
+const LIGHTS_R: f32 = 7.0;
+const LIGHTS_GAP: f32 = 22.0;
+
+/// p567: where the pointer shows the lights' signs (all three, as macOS).
+fn lights_area() -> Rect {
+    Rect::new(
+        LIGHTS_X - LIGHTS_R - 3.0,
+        30.0 - LIGHTS_R - 5.0,
+        2.0 * LIGHTS_GAP + 2.0 * LIGHTS_R + 6.0,
+        2.0 * LIGHTS_R + 10.0,
+    )
 }
 
 fn magnifier(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
