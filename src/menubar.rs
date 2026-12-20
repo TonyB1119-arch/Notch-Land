@@ -3302,6 +3302,8 @@ impl MenuBar {
 
             // -- the open panel
             if let Some(pn) = pan {
+                // p568: the Control Center's rims as they were before 564 (everything else keeps its thin rims)
+                crate::gfx::set_full_rims(matches!(pn, Panel::Control | Panel::Focus | Panel::AddCtl | Panel::Ctl(_)));
                 let capr = lay.items.iter().find(|(_, b)| *b == pn.bar()).map(|(r, _)| *r).unwrap_or_default();
                 // it grows from the top and settles
                 let s = 0.90 + 0.10 * e;
@@ -3418,6 +3420,7 @@ impl MenuBar {
                         draw_size_menu(&mut p, &mut lay, tr, c, cur, hot);
                     }
                 }
+                crate::gfx::set_full_rims(false);
             }
             // the pop-ups under the bar: over everything, and still while the bar slides away
             p.set_local(1.0, 0.0, 0.0, 0.0, 0.0);

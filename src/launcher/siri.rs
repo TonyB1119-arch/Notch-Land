@@ -1469,11 +1469,9 @@ impl Win {
                     const GAP: f32 = 12.0;
                     let area = Rect::new(20.0, HEAD, w - 40.0, h - HEAD);
                     let cw = ((area.w - GAP) * 0.5).floor();
-                    // (the cards' heights come from how long their words are, not from laying the words out: a long
-                    // list stays cheap)
-                    let lines = |s: &str, px_per_char: f32, most: f32| {
-                        ((s.chars().count() as f32 * px_per_char / (cw - 28.0).max(20.0)).ceil()).clamp(0.0, most)
-                    };
+                    // p568: the cards' heights come from their titles as they really wrap (measured once each and
+                    // kept) and from how long their first words are
+                    let title_st = TextStyle::new(17.0, Color::white(0.96)).weight(700).top().wrap();
                     let mut lay: Vec<(Rect, Result<&'static str, usize>)> = Vec::with_capacity(shown.len() + 6);
                     let mut col_y = [TOP, TOP];
                     let mut last_sec = "";
@@ -1487,10 +1485,9 @@ impl Win {
                         }
                         let c = &list[i];
                         let pv_n = c.turns.first().map(|(_, a)| a.chars().count().min(160)).unwrap_or(0);
-                        let tl = lines(&c.title, 9.6, 3.0).max(1.0);
+                        let th = title_h(&mut p, &c.title, &title_st, cw - 28.0, 3.0);
                         let pl = ((pv_n as f32 * 6.6 / (cw - 28.0).max(20.0)).ceil()).clamp(0.0, 6.0);
-                        let ch =
-                            (40.0 + tl * 21.0 + if pl > 0.0 { 8.0 + pl * 16.0 } else { 0.0 } + 18.0).max(cw * 0.72);
+                        let ch = (40.0 + th + if pl > 0.0 { 8.0 + pl * 16.0 } else { 0.0 } + 18.0).max(cw * 0.72);
                         let k = if col_y[1] < col_y[0] { 1 } else { 0 };
                         lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), Err(i)));
                         col_y[k] += ch + GAP;
@@ -1506,7 +1503,6 @@ impl Win {
                         Rect::new(area.x + 4.0, y0 + 4.0, area.w - 8.0, 42.0),
                         &TextStyle::new(30.0, Color::white(0.97)).weight(700),
                     );
-                    let title_st = TextStyle::new(17.0, Color::white(0.96)).weight(700).top().wrap();
                     let prev_st = TextStyle::new(12.5, Color::white(0.50)).top().wrap();
                     let when_st = TextStyle::new(11.5, Color::white(0.45)).semibold();
                     let sec_st = TextStyle::new(13.0, Color::white(0.42)).semibold();
@@ -1556,8 +1552,11 @@ impl Win {
                                 );
                                 let inner = Rect::new(r.x + 14.0, r.y + 34.0, r.w - 28.0, r.h - 34.0 - 14.0);
                                 p.push_clip(inner);
-                                let th = lines(&c.title, 9.6, 3.0).max(1.0) * 21.0;
+                                // p568: the title's real height (its words never run under the first words of the answer)
+                                let th = title_h(&mut p, &c.title, &title_st, inner.w, 3.0);
+                                p.push_clip(Rect::new(inner.x, inner.y, inner.w, th + 1.0));
                                 p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
+                                p.pop_clip();
                                 let pv = c.turns.first().map(|(_, a)| preview(a)).unwrap_or_default();
                                 if !pv.is_empty() {
                                     p.text(&pv, Rect::new(inner.x, inner.y + th + 8.0, inner.w, 200.0), &prev_st);
@@ -2107,15 +2106,15 @@ fn side_panel(
     // (p563: one column of cards once the list is narrow)
     let two = area.w >= 300.0;
     let cw = if two { ((area.w - GAP) * 0.5).floor() } else { area.w };
-    // (the cards' heights come from how long their words are, not from laying the words out: a long list stays cheap)
-    let lines =
-        |s: &str, px: f32, most: f32| ((s.chars().count() as f32 * px / (cw - 24.0).max(20.0)).ceil()).clamp(1.0, most);
+    // p568: the cards' heights come from their titles as they really wrap (measured once each and kept) and from how
+    // long their first words are
+    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
     let mut lay: Vec<(Rect, usize, Option<String>)> = Vec::with_capacity(shown.len());
     let mut col_y = [0.0f32, 0.0];
     for &i in shown {
         let c = &side[i];
         let tag = c.turns.iter().find_map(|(_, a)| super::pic_tags(a).into_iter().next());
-        let tl = lines(&c.title, 8.6, 4.0);
+        let th = title_h(p, &c.title, &title_st, cw - 24.0, 4.0);
         let extra = if tag.is_some() {
             8.0 + cw * 0.78
         } else {
@@ -2127,7 +2126,7 @@ fn side_panel(
                 0.0
             }
         };
-        let ch = (36.0 + tl * 19.0 + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
+        let ch = (36.0 + th + extra + 14.0).max(if two { cw * 0.9 } else { 120.0 });
         let k = if two && col_y[1] < col_y[0] { 1 } else { 0 };
         lay.push((Rect::new(k as f32 * (cw + GAP), col_y[k], cw, ch), i, tag));
         col_y[k] += ch + GAP;
@@ -2149,7 +2148,6 @@ fn side_panel(
         );
         p.text(small, Rect::new(area.x, cy + 2.0, area.w, 20.0), &TextStyle::new(12.0, Color::white(0.42)).center());
     }
-    let title_st = TextStyle::new(15.0, Color::white(0.96)).weight(700).top().wrap();
     let prev_st = TextStyle::new(12.0, Color::white(0.50)).top().wrap();
     let when_st = TextStyle::new(11.0, Color::white(0.45)).semibold();
     p.push_clip(area);
@@ -2169,8 +2167,10 @@ fn side_panel(
             p.stroke_rounded(r.inset(1.0), 21.0, 2.0, Color::rgba(0.26, 0.53, 1.0, 1.0));
         }
         p.text(&super::chat_when(c.at), Rect::new(r.x + 12.0, r.y + 11.0, r.w - 40.0, 15.0), &when_st);
-        let th = lines(&c.title, 8.6, 4.0) * 19.0;
-        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (r.h - 40.0).max(1.0));
+        // p568: the title's real height, so the picture or the words under it never cover it (and a title longer than
+        // its four lines stops cleanly at the last one)
+        let th = title_h(p, &c.title, &title_st, r.w - 24.0, 4.0);
+        let inner = Rect::new(r.x + 12.0, r.y + 30.0, r.w - 24.0, (th + 1.0).min((r.h - 40.0).max(1.0)));
         p.push_clip(inner);
         p.text(&c.title, Rect::new(inner.x, inner.y, inner.w, th + 4.0), &title_st);
         p.pop_clip();
@@ -2253,6 +2253,36 @@ fn section_of(at: u64) -> &'static str {
         7..=29 => "Previous 30 Days",
         _ => "Older",
     }
+}
+
+thread_local! {
+    /// p568: how tall each chat's title is once wrapped (its words, its width, its size), kept so a long list stays
+    /// cheap.
+    static TITLE_H: RefCell<std::collections::HashMap<(u64, u32, u32), f32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// p568: how tall a chat's title is drawn: its words wrapped in `w` as they will be (long words wrap early, so the
+/// count of its letters is not enough), at most `most` lines. Measured once for each title and width, then kept.
+fn title_h(p: &mut Painter, s: &str, st: &TextStyle, w: f32, most: f32) -> f32 {
+    use std::hash::{Hash, Hasher};
+    let w = w.max(20.0);
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hs);
+    let key = (hs.finish(), (w * 2.0).round() as u32, (st.size * 10.0).round() as u32);
+    if let Some(h) = TITLE_H.with(|m| m.borrow().get(&key).copied()) {
+        return h;
+    }
+    let one = p.measure("Ag", st).1.max(1.0);
+    let h = p.measure_wrapped(s, st, w).clamp(one, one * most.max(1.0));
+    TITLE_H.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 2048 {
+            m.clear();
+        }
+        m.insert(key, h);
+    });
+    h
 }
 
 /// The first words of an answer, on one line, for the list.

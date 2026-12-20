@@ -1415,9 +1415,10 @@ impl Launcher {
         let open_to = if self.open { 1.0 } else { 0.0 };
         // p566: the Mac 27 look comes and goes as quickly as Apple's (0.10 s in, 0.065 s out, measured frame by frame);
         // its shape and its grow-in stay as they were
+        // p568: calmer than Apple's (as asked): 0.22 s in and 0.16 s out, the same curves
         let dur = match (self.mac27_on(), self.open) {
-            (true, true) => 0.10,
-            (true, false) => 0.065,
+            (true, true) => 0.22,
+            (true, false) => 0.16,
             (false, true) => 0.22,
             (false, false) => 0.17,
         };

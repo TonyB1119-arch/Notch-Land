@@ -1834,9 +1834,32 @@ const GLOW_RINGS: [(f32, f32); 4] = [(0.6, 0.05), (1.2, 0.03), (1.8, 0.016), (2.
 pub const RIM_THIN: f32 = 0.5;
 
 /// p564: how wide a rim asked to be `w` wide is drawn.
+/// p568: as wide as asked while the Control Center draws (its rims as they were before 564).
 pub fn rim_w(w: f32) -> f32 {
+    if full_rims() {
+        return w;
+    }
     (w * RIM_THIN).max(0.5).min(w)
 }
+
+thread_local! {
+    /// p568: rims drawn as they were before 564 (as wide as asked, the fuller glow inside the edge, the brighter glass
+    /// line): on only while the Control Center draws.
+    static FULL_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// p568: the Control Center's rims as they were before 564: on while it draws, off again once it is drawn.
+pub fn set_full_rims(on: bool) {
+    FULL_RIMS.with(|c| c.set(on));
+}
+
+/// p568: whether rims are drawn as they were before 564 now.
+fn full_rims() -> bool {
+    FULL_RIMS.with(|c| c.get())
+}
+
+/// p568: the glow's rings as they were before 564 (the Control Center's).
+const GLOW_RINGS_FULL: [(f32, f32); 4] = [(1.2, 0.055), (2.4, 0.034), (3.6, 0.018), (4.8, 0.007)];
 
 /// Where a glass rim (Apple's Liquid Glass edge) is lit, along its edge (0 facing the light, 1 the far side).
 const GLOW_LIGHT: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.3), (0.7, 0.3), (1.0, 0.75)];
@@ -1875,7 +1898,9 @@ impl<'a> Painter<'a> {
         if glow_k <= 0.001 {
             return;
         }
-        for (inset, a) in GLOW_RINGS {
+        // (p568: the Control Center's glow as it was before 564)
+        let rings = if full_rims() { GLOW_RINGS_FULL } else { GLOW_RINGS };
+        for (inset, a) in rings {
             if r.w.min(r.h) < 2.0 * inset + 4.0 {
                 break;
             }
@@ -1943,8 +1968,13 @@ impl<'a> Painter<'a> {
         let sm =
             if self.smooth && rad > 0.01 { ((budget / rad - 1.0).clamp(0.0, 1.0) * 8.0).round() / 8.0 } else { 0.0 };
         let reach_px = ((1.0 + sm) * rad_px).min((budget * sc).ceil());
-        // (p564: a narrower glow inside the rim)
-        let band_px = ((0.1 * rad + 1.0).clamp(1.5, 4.0).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0;
+        // (p564: a narrower glow inside the rim; p568: the Control Center's as it was before)
+        let full = full_rims();
+        let band_px = if full {
+            ((0.2 * rad + 1.5).clamp(3.0, 8.5).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0
+        } else {
+            ((0.1 * rad + 1.0).clamp(1.5, 4.0).min(budget * 0.8).max(1.0) * sc * 2.0).round() / 2.0
+        };
         let q = |v: f32| (v * 4.0).round().max(0.0) as u32;
         let step = (dir.1.atan2(dir.0) / std::f32::consts::TAU * 32.0).round() as i32;
         let ang = step as f32 / 32.0 * std::f32::consts::TAU;
@@ -1953,7 +1983,7 @@ impl<'a> Painter<'a> {
             q(reach_px),
             (sm * 8.0) as u32,
             q(band_px),
-            step.rem_euclid(32) as u32 + 32 * (sc * 8.0).round() as u32,
+            step.rem_euclid(32) as u32 + 32 * (sc * 8.0).round() as u32 + if full { 1 << 20 } else { 0 },
         );
         let frame = self.res.frame;
         let mut cache = self.res.bevels.borrow_mut();
@@ -3802,6 +3832,8 @@ pub(crate) fn bevel_pixels(
     lx: f32,
     ly: f32,
 ) -> (usize, usize, usize, Vec<u32>) {
+    // (p568: the Control Center's rim as it was before 564)
+    let full = full_rims();
     // -- the corner's outline, as smooth_rounded_rect draws it, in the corner's own frame: the corner at (0, 0), the
     // top edge along +x and the left edge along +y; the glass is at +x, +y
     let s = sm.clamp(0.0, 1.0);
@@ -3929,15 +3961,15 @@ pub(crate) fn bevel_pixels(
             // it covers across the edge (so on a curve it never breaks up into dots), lit all the way round and
             // brightest where the edge faces the light (the top left) and on the far side (the bottom right), as on
             // Apple's glass; no dark line
-            // (p564: finer, and closer to the very edge)
-            let w = line_w * 0.34;
-            let c0 = 0.40 * px1;
+            // (p564: finer, and closer to the very edge; p568: the Control Center's as it was before)
+            let (w, c0) = if full { (line_w * 0.47, 0.55 * px1) } else { (line_w * 0.34, 0.40 * px1) };
             let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
             let fs = f.max(0.0).powi(3);
             let bs = (-f).max(0.0).powi(3);
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
-            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * (0.01 + 0.035 * fs + 0.05 * bs);
+            let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.01 + 0.035 * fs + 0.05 * bs };
+            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * gk;
             // colour: a touch cool where it faces the light, a touch warm on the far side
             let wsum = fs + bs + 1e-4;
             let tw = (fs + bs).min(1.0);

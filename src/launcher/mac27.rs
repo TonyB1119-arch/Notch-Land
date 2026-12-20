@@ -5781,8 +5781,8 @@ impl Launcher {
             }
             if closing {
                 // closing: it shrinks toward the bar, speeding up, as it fades (about 0.13 s)
-                // p567: about 0.11 s, as Apple's
-                s.pk = (s.pk - dt / 0.11).max(0.0);
+                // p568: calmer: about 0.18 s (Apple's is 0.11 s)
+                s.pk = (s.pk - dt / 0.18).max(0.0);
             } else {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
@@ -5792,8 +5792,8 @@ impl Launcher {
                     s.ghost.clear();
                 }
                 // opening: it grows out of the bar from 45 % with a quick ease out (about 0.15 s)
-                // p567: about a quarter of a second, as Apple's (its full size in the first 0.15 s)
-                s.pk = (s.pk + dt / 0.24).min(1.0);
+                // p568: calmer: about 0.36 s (Apple's is a quarter of a second), on the same curve
+                s.pk = (s.pk + dt / 0.36).min(1.0);
             }
             let keep = s.sh;
             // the results panel is a spring: it overshoots a little when it opens and settles
