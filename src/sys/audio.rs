@@ -25,6 +25,16 @@ const LEVEL_WINDOW: usize = SAMPLE_RATE as usize / 25;
 /// 0..1 loudness about 25 times per second. COM must be initialised on the
 /// calling thread.
 pub fn capture(stop: &AtomicBool, max_secs: u32, mut on_level: impl FnMut(f32)) -> Result<Vec<i16>, String> {
+    capture_windows(stop, max_secs, |w| on_level(level(w)))
+}
+
+/// p572: as `capture`, but `on_window` gets each short window of sound itself (about 25 a second), so the caller
+/// can hear more than how loud it is (see `tone`).
+pub fn capture_windows(
+    stop: &AtomicBool,
+    max_secs: u32,
+    mut on_window: impl FnMut(&[i16]),
+) -> Result<Vec<i16>, String> {
     let max = (max_secs * SAMPLE_RATE) as usize;
     let mut out: Vec<i16> = Vec::with_capacity(SAMPLE_RATE as usize * 30);
     unsafe {
@@ -80,7 +90,7 @@ pub fn capture(stop: &AtomicBool, max_secs: u32, mut on_level: impl FnMut(f32)) 
                     cap.ReleaseBuffer(frames).map_err(|e| e.to_string())?;
                 }
                 while out.len() - window_start >= LEVEL_WINDOW {
-                    on_level(level(&out[window_start..window_start + LEVEL_WINDOW]));
+                    on_window(&out[window_start..window_start + LEVEL_WINDOW]);
                     window_start += LEVEL_WINDOW;
                 }
             }
@@ -107,6 +117,71 @@ pub fn rms(s: &[i16]) -> f32 {
 pub fn level(s: &[i16]) -> f32 {
     let db = 20.0 * rms(s).max(1e-6).log10();
     ((db + 50.0) / 38.0).clamp(0.0, 1.0)
+}
+
+/// p572: what a voice sounds like in one short window (16 kHz): how much of it is bass (under about 300 Hz) and how
+/// much is treble (over about 2 kHz), each 0 - 1, and its pitch (0 for a low voice, about 85 Hz, to 1 for a high
+/// one, about 320 Hz; below 0 when there is no clear pitch, as in "s" or silence). Cheap enough for every window, and
+/// it needs no memory of its own.
+pub fn tone(s: &[i16]) -> [f32; 3] {
+    const N: usize = LEVEL_WINDOW;
+    let n = s.len().min(N);
+    if n < 400 {
+        return [0.5, 0.2, -1.0];
+    }
+    let mut buf = [0f32; N];
+    let x = &mut buf[..n];
+    for (o, &v) in x.iter_mut().zip(s) {
+        *o = v as f32 / 32768.0;
+    }
+    let mean = x.iter().sum::<f32>() / n as f32;
+    for o in x.iter_mut() {
+        *o -= mean;
+    }
+    // one-pole filters: under 300 Hz, and over 2 kHz (what is left above a 2 kHz low-pass)
+    let pole = |hz: f32| (-2.0 * std::f32::consts::PI * hz / SAMPLE_RATE as f32).exp();
+    let (al, ah) = (pole(300.0), pole(2000.0));
+    let (mut lp, mut lp2) = (0f32, 0f32);
+    let (mut e, mut el, mut eh) = (1e-9f32, 0f32, 0f32);
+    for &v in x.iter() {
+        lp = lp * al + v * (1.0 - al);
+        lp2 = lp2 * ah + v * (1.0 - ah);
+        let hp = v - lp2;
+        e += v * v;
+        el += lp * lp;
+        eh += hp * hp;
+    }
+    // (speech: bass about a third to nearly all of it, treble a few percent, more in "s" and "t")
+    let bass = ((el / e - 0.2) / 0.7).clamp(0.0, 1.0);
+    let treb = ((eh / e).sqrt() / 0.7).clamp(0.0, 1.0);
+    // the pitch: where the window best matches itself shifted (85 - 320 Hz), taking the shortest shift that is
+    // nearly as good as the best (so a voice is not heard an octave too low)
+    const LO: usize = 50;
+    const HI: usize = 188;
+    let hi = HI.min(n / 2);
+    let mut r = [0f32; HI + 1];
+    let mut best = 0f32;
+    for lag in LO..=hi {
+        let (mut xy, mut xx, mut yy) = (0f32, 1e-9f32, 1e-9f32);
+        for (a, b) in x[..n - lag].iter().zip(&x[lag..]) {
+            xy += a * b;
+            xx += a * a;
+            yy += b * b;
+        }
+        r[lag] = xy / (xx * yy).sqrt();
+        best = best.max(r[lag]);
+    }
+    let mut pitch = -1.0;
+    if best > 0.45 {
+        for lag in LO + 1..hi {
+            if r[lag] >= 0.88 * best && r[lag] >= r[lag - 1] && r[lag] >= r[lag + 1] {
+                let f0 = SAMPLE_RATE as f32 / lag as f32;
+                pitch = ((f0 / 85.0).ln() / (320.0f32 / 85.0).ln()).clamp(0.0, 1.0);
+                break;
+            }
+        }
+    }
+    [bass, treb, pitch]
 }
 
 /// 16-bit mono PCM wrapped in a RIFF/WAVE header.
