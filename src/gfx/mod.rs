@@ -3744,11 +3744,35 @@ impl<'a> Painter<'a> {
         let Some(dc1) = &self.dc1 else { return };
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
         let key: RKey = (if self.smooth { 19 } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
-        let mut buf = [D2D1_GRADIENT_STOP::default(); 8];
-        let n = stops.len().min(buf.len());
-        for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
-            *slot = D2D1_GRADIENT_STOP { position: *pos, color: d2c(c.alpha(self.alpha)) };
+        // p571: the light fades out sooner along each side (Apple's): the lit ends of the outline are drawn about a
+        // quarter shorter, the dim middle longer, the corners as bright as before
+        const AT: [f32; 9] = [0.0, 0.08, 0.2, 0.36, 0.5, 0.64, 0.8, 0.92, 1.0];
+        let src = &stops[..stops.len().min(8)];
+        let warp = |t: f32| {
+            if t < 0.5 {
+                0.5 * (2.0 * t).powf(0.625)
+            } else {
+                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(0.625)
+            }
+        };
+        let color_at = |t: f32| -> Color {
+            let first = src[0];
+            if t <= first.0 {
+                return first.1;
+            }
+            for w in src.windows(2) {
+                let ((t0, c0), (t1, c1)) = (w[0], w[1]);
+                if t <= t1 {
+                    return if t1 - t0 > 1e-5 { c0.lerp(c1, (t - t0) / (t1 - t0)) } else { c1 };
+                }
+            }
+            src[src.len() - 1].1
+        };
+        let mut buf = [D2D1_GRADIENT_STOP::default(); 9];
+        for (slot, &pos) in buf.iter_mut().zip(AT.iter()) {
+            *slot = D2D1_GRADIENT_STOP { position: pos, color: d2c(color_at(warp(pos)).alpha(self.alpha)) };
         }
+        let n = AT.len();
         // (corners: across the other diagonal, so the top right and bottom left corners are both half way)
         let end = if corners {
             let k = 2.0 * r.w * r.h / (r.w * r.w + r.h * r.h).max(0.01);
@@ -3982,12 +4006,13 @@ pub(crate) fn bevel_pixels(
             // (p564: finer, and closer to the very edge; p568: the Control Center's as it was before)
             let (w, c0) = if full { (line_w * 0.47, 0.55 * px1) } else { (line_w * 0.34, 0.40 * px1) };
             let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
-            let fs = f.max(0.0).powi(3);
-            let bs = (-f).max(0.0).powi(3);
+            // p571: the light fades out sooner along the sides (Apple's): it hugs the corners that face the light
+            let fs = f.max(0.0).powi(7);
+            let bs = (-f).max(0.0).powi(7);
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
             let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.01 + 0.035 * fs + 0.05 * bs };
-            let lit = line * (0.30 + 0.62 * fs + 0.45 * bs) + glow * gk;
+            let lit = line * (if full { 0.30 } else { 0.26 } + 0.62 * fs + 0.45 * bs) + glow * gk;
             // colour: a touch cool where it faces the light, a touch warm on the far side
             let wsum = fs + bs + 1e-4;
             let tw = (fs + bs).min(1.0);

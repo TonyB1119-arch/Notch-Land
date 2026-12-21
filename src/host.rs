@@ -1366,7 +1366,10 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
     let grad = c.CreateLinearGradientBrush()?;
     grad.SetStartPoint(v2(0.0, 0.0))?;
     grad.SetEndPoint(v2(1.0, 1.0))?;
-    for (o, a) in [(0.0f32, 140u8), (0.5, 26), (1.0, 105)] {
+    // (p571: the light fades out sooner along the sides, as on Apple's glass)
+    for (o, a) in
+        [(0.0f32, 140u8), (0.08, 104), (0.2, 76), (0.36, 48), (0.5, 26), (0.64, 41), (0.8, 60), (0.92, 80), (1.0, 105)]
+    {
         let stop =
             c.CreateColorGradientStopWithOffsetAndColor(o, windows::UI::Color { A: a, R: 255, G: 255, B: 255 })?;
         grad.ColorStops()?.Append(&stop)?;
