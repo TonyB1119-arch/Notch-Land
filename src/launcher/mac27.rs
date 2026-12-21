@@ -5113,6 +5113,9 @@ thread_local! {
     /// p572: what the voice sounds like, eased (bass, treble, pitch), how sure of it the orb is, the speaker's usual
     /// pitch, how long it has been quiet and the last frame's time.
     static ORB_VOICE: std::cell::Cell<[f32; 7]> = const { std::cell::Cell::new([0.5, 0.3, 0.5, 0.0, 0.5, 1.0, -1.0]) };
+    /// p573: how loud this speaker usually talks (the orb's own loudness scale) and the last frame's time; kept from
+    /// one time Siri listens to the next.
+    static ORB_GAIN: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([1.15, -1.0]) };
     /// The orb's picture, kept from frame to frame so it is not made again each time.
     static ORB_PX: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -5136,6 +5139,24 @@ fn orb(p: &mut Painter, c: Rect, k: f32, light: f32, t: f32, live: f32, heard: O
         return;
     }
 
+    // p573: a soft voice is lifted to look like talking: the orb learns how loud this speaker usually talks and brings
+    // a quiet one up to about normal (never a loud one down, and never the room's own hum, under about -47 dBFS)
+    let heard = heard.map(|v| {
+        ORB_GAIN.with(|g| {
+            let [mut usual, last] = g.get();
+            let dt = if last < 0.0 { 0.0 } else { (t - last).clamp(0.0, 0.1) };
+            if v > 0.35 {
+                usual += (v - usual) * (1.0 - (-dt * if v > usual { 2.0 } else { 0.6 }).exp());
+            }
+            g.set([usual, t]);
+            let k = (1.15 / usual.max(0.3)).clamp(1.0, 2.5);
+            if v < 0.35 {
+                v
+            } else {
+                0.35 + (v - 0.35) * k
+            }
+        })
+    });
     // p572: what the voice sounds like, eased; the orb is sure of it once the voice is clearly heard, and lets go after
     // a moment of quiet
     let voice = ORB_VOICE.with(|o| {
@@ -5258,6 +5279,11 @@ const ORB_EXT: f32 = 1.24;
 /// it, and the ends taper into a thin, cool streak. They move quickly, as
 /// Apple's do, but held in: none ever reaches far past the others. The voice changes how much and where they swell
 /// and slide, never how many there are.
+/// p573: as in Apple's video, the white core is never pinned to the middle: blue (the core) wanders along the lens
+/// inside where red and green overlap, so the white drifts with the colours round it and the yellow, red and cyan
+/// edges keep trading places, while the band as a whole stays centred on its line (it opens and closes about the
+/// middle and never swings up and down). The ball is never quite still either, but only just: quiet it breathes
+/// and the streak drifts a hair; talking it swells evenly with the voice and sways and wobbles faintly sideways.
 /// `level`: 0 silence, 1 soft talking, 1.6 normal talking, up to 2.2 loud; `ph` the waves' phase; `exc` how lively
 /// the voice is; `s` how far the light has come in (it grows out from the middle); `voice` what the voice sounds
 /// like: its bass, treble and pitch (each 0 - 1) and how sure of them the orb is (0 - 1).
@@ -5324,16 +5350,34 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
     let up_k = 1.0 + 0.1 * (0.83 * ldrift + 1.0).sin() * (0.37 * ldrift).sin().abs().sqrt();
     let dn_k = 1.0 + 0.1 * (0.61 * ldrift + 4.0).sin() * (0.29 * ldrift + 2.0).sin().abs().sqrt();
     let cap = 0.8 * (0.85 + (1.0 - 0.85) * ss(0.3, 1.0, lv)) * (1.0 + 0.3 * ss(0.85, 1.375, lv)) + 1e-4;
-    let (lh0, lh1, lsl) = (0.3 * (1.0 - 0.12 + 2.0 * 0.12 * low), 0.4, 0.22 * (1.0 - 0.1 + 2.0 * 0.1 * high));
+    let (lh0, lh1, lsl) = (0.3 * (1.0 - 0.12 + 2.0 * 0.12 * low), 0.4, 0.38 * (1.0 - 0.1 + 2.0 * 0.1 * high));
     // (quiet, the lights sit closer together, so a thin lens is mostly white with only a hint of colour)
-    let qlo = 0.5 * (1.0 - ss(0.2, 0.8, lv));
+    let qlo = 0.2 * (1.0 - ss(0.2, 0.8, lv));
     let lsl = lsl * (1.0 - qlo);
     // how far the ribbon reaches either side: half the ball quiet, to its edges loud, growing out from the middle
-    let len = (0.50 + (1.02 - 0.50) * open) * (0.35 + 0.65 * s);
+    // (p573: quiet, it is never quite still either: the streak drifts a little side to side, bobs a little up and down
+    // and grows and shrinks a touch, as Apple's does, all of it fading out once the voice comes)
+    let idle = 1.0 - open;
+    let len = (0.50 + (1.02 - 0.50) * open) * (0.35 + 0.65 * s) * (1.0 + 0.05 * idle * (0.9 * ph + 2.0).sin());
+    let idx = 0.08 * idle * (0.7 * (0.55 * ph + 1.0).sin() + 0.3 * (1.3 * ph).sin());
     // the whole ribbon: a touch under the middle, tilted (lower on the left), with a slow bob and sway
-    let c0 = -0.02 + 0.012 * (0.41 * ph).sin() - 0.06 * known * open * (pitch - 0.5);
+    let c0 = (-0.02) + 0.012 * (0.41 * ph).sin() + 0.015 * idle * (0.8 * ph + 0.3).sin()
+        - 0.06 * known * open * (pitch - 0.5);
     let tilt = -0.13 * (1.0 - 0.9 * open) + 0.04 * (1.0 - 0.9 * open) * (0.29 * ph + 1.3).sin();
-    let un = |i: usize| ((i as f32 + 0.5) / n as f32 * 2.0 - 1.0) * ORB_EXT;
+    // p573: the ball itself is never quite still, as Apple's: quiet it breathes, slowly and barely; talking it swells a
+    // touch with the voice, evenly (never up or down), and sways a little sideways after the light inside
+    let breath = 0.012 * (0.6 * (0.8 * ph).sin() + 0.4 * (0.47 * ph + 1.1).sin()) * (1.0 - open);
+    let swell = 0.06 * open * (0.55 * low + 0.45 * ss(0.3, 1.2, lv) - 0.5);
+    let bk = 1.0 + breath + swell;
+    let bx = 0.01 * (0.35 + 0.65 * open) * (0.6 * (0.45 * ldrift + 0.7).sin() + 0.4 * (0.23 * ph + 2.0).sin());
+    // (and, talking, a faint jelly wobble: a little wider as it gets a little shorter, and back)
+    let wig = 0.005 * open * (0.6 * (1.9 * ldrift + 0.4).sin() + 0.4 * (3.1 * ph + 2.2).sin());
+    let (kx, ky) = (bk * (1.0 + wig), bk * (1.0 - wig));
+    let (sx, sy, step) =
+        ((ORB_EXT * (1.0 / n as f32 - 1.0) - bx) / kx, ORB_EXT * (1.0 / n as f32 - 1.0) / ky, 2.0 * ORB_EXT / n as f32);
+    let (stx, sty) = (step / kx, step / ky);
+    let un = |i: usize| sx + stx * i as f32;
+    let unv = |i: usize| sy + sty * i as f32;
     // per column: the ribbon's middle (in the ball's units), the white line and each colour's line (in the wave's
     // units, up from the middle), and how strongly it shows there
     let mut mids = [0f32; ORB_MAX];
@@ -5368,6 +5412,9 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
             // (no light ever flies far out: its top and bottom ease into a ceiling and a floor that follow the lens,
             // and none may lead the next one by more than a little, so a swell can't fling one past the rest)
             let sc = |x: f32, l: f32| x / (1.0 + (x / l).powi(8)).powf(0.125);
+            let wnd = 0.85
+                * (1.0 - 0.35 * ss(1.0, 1.375, lv))
+                * (0.7 * (u + 1.8 * ldrift).sin() + 0.3 * (0.6 * u - 2.466 * ldrift + 2.0).sin());
             let mut tops = [0f32; 3];
             let mut bots = [0f32; 3];
             let mut ch = [[0f32; 2]; 3];
@@ -5377,7 +5424,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 let b = ldrift * (0.8 - 0.21 * fi) + 1.3 + 2.6 * fi;
                 // (as in Apple's video: blue mostly stays inside the other two, so the core burns white, while red
                 // and green swing out around it, red the furthest, making yellow, red and a little green)
-                let (hf, sf) = [(0.9, 0.6), (0.85, 0.2), (1.0, 0.3)][i];
+                let (hf, sf) = [(0.9, 0.6), (0.85, 0.4), (1.0, 0.55)][i];
                 let hf = hf + (1.0 - hf) * qlo;
                 // (each light reaches its own way along the lens, so the tips take on its colour, as Apple's do)
                 let wi = [0.86 + 0.07 * (0.31 * ldrift + 0.4).sin(), 0.86 + 0.07 * (0.27 * ldrift + 2.9).sin(), 1.0][i];
@@ -5386,6 +5433,9 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 let lim = cap * (1.0 - xi * xi).powf(1.75) + 1e-4;
                 let mut c = lens * lsl * sf * (1.4 * u + a).sin();
                 let mut h = hf * lens * (lh0 + lh1 * (0.5 + 0.5 * (0.8 * 1.4 * u - b).sin()));
+                if i == 1 {
+                    c += 0.3 * wnd * lens;
+                }
                 if i == 2 {
                     // (blue sits where red and green overlap, a little smaller than that overlap: the white core)
                     let (top, bot) = (
@@ -5393,16 +5443,29 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                         (ch[0][0] - ch[0][1]).max(ch[1][0] - ch[1][1]),
                     );
                     let ov = (0.5 * (top - bot)).max(0.0);
-                    c += 0.9 * (0.5 * (top + bot) - c);
-                    h += 0.9 * (((0.68 + (1.0 - 0.68) * qlo) * ov).max(0.2 * h) - h);
+                    c += 0.4 * (0.5 * (top + bot) - c);
+                    h += 0.4 * (((0.8 + (1.0 - 0.8) * qlo) * ov).max(0.2 * h) - h);
                     c += 0.8 * (ch[1][0] - c);
                     c -= (1.0 - qlo) * h * (0.3 + 0.7 * (0.5 * 1.4 * u + 1.5 * ldrift).sin());
+                }
+                if i == 2 {
+                    c += wnd * lens;
+                    // (it wanders inside where red and green overlap, so the white core moves within the yellow and
+                    // blue never shows on its own)
+                    let (top, bot) = (
+                        (ch[0][0] + ch[0][1]).min(ch[1][0] + ch[1][1]),
+                        (ch[0][0] - ch[0][1]).max(ch[1][0] - ch[1][1]),
+                    );
+                    let (bt, bb) = ((c + h).min(top), (c - h).max(bot));
+                    let (ct, hb) = (0.5 * (bt + bb), (0.5 * (bt - bb)).max(0.0));
+                    c += 0.8 * (ct - c);
+                    h += 0.8 * (hb - h);
                 }
                 ch[i] = [c, h];
                 tops[i] = sc((c + h) * up_k, lim);
                 bots[i] = sc((c - h) * dn_k, lim);
             }
-            let lead = 0.12 * shape * (0.35 + (1.0 - 0.35) * ss(0.15, 0.6, lv)) + 1e-4;
+            let lead = 0.2 * shape * (0.9 + (1.0 - 0.9) * ss(0.15, 0.6, lv)) + 1e-4;
             let (ts, bs) = (tops[0] + tops[1] + tops[2], bots[0] + bots[1] + bots[2]);
             for (i, lt) in lights[x].iter_mut().enumerate() {
                 // (measured from the other two lights' average, which changes smoothly along the lens)
@@ -5411,6 +5474,14 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
                 let bot = if bots[i] < b2 { b2 - sc(b2 - bots[i], lead) } else { bots[i] };
                 lt[0] = 0.5 * (top + bot);
                 lt[1] = 0.5 * (top - bot);
+            }
+            // (p573: as Apple's, the band itself stays centred on its line: it opens and closes about the middle, and
+            // only the colours and the white move inside it)
+            let (top, bot) =
+                lights[x].iter().fold((f32::MIN, f32::MAX), |(t, b), l| (t.max(l[0] + l[1]), b.min(l[0] - l[1])));
+            let oc = 0.375 * (top + bot);
+            for lt in lights[x].iter_mut() {
+                lt[0] -= oc;
             }
             let smax = |a: f32, b: f32| {
                 let h = (0.1 - (a - b).abs()).max(0.0) / 0.1;
@@ -5437,11 +5508,11 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
         }
         // (fading out smoothly past its ends)
         // (quiet, brightest a little left of the middle, tapering toward the right, as Apple's streak)
-        let xg = (u + 0.10 * (1.0 - open)) / len;
+        let xg = (u + 0.10 * (1.0 - open) - idx) / len;
         let gk = 1.15 - 0.4 * open;
         gains[x] = (-(xg * gk) * (xg * gk)).exp() * ss(1.25, 0.85, xg.abs());
     }
-    let edge_px = n as f32 * 0.5 / ORB_EXT;
+    let edge_px = n as f32 * 0.5 / ORB_EXT * bk;
     // (where along the ball the quiet streak lights the glass warm below and cool above: the same down each column)
     let mut cus = [[0f32; 2]; ORB_MAX];
     for (x, c) in cus.iter_mut().enumerate().take(n) {
@@ -5454,7 +5525,7 @@ fn orb_pixels(px: &mut [u32], n: usize, level: f32, ph: f32, exc: f32, s: f32, v
     let pink = (0.5 + 0.5 * (0.23 * ph + 0.8).sin()) * open;
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     for y in 0..n {
-        let v = un(y);
+        let v = unv(y);
         let line = &mut px[y * n..(y + 1) * n];
         for (x, out) in line.iter_mut().enumerate() {
             let u = un(x);

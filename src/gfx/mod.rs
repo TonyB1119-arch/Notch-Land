@@ -3746,13 +3746,14 @@ impl<'a> Painter<'a> {
         let key: RKey = (if self.smooth { 19 } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
         // p571: the light fades out sooner along each side (Apple's): the lit ends of the outline are drawn about a
         // quarter shorter, the dim middle longer, the corners as bright as before
+        // (p573: the light on the rims ends sooner: the lit ends are about half as long again)
         const AT: [f32; 9] = [0.0, 0.08, 0.2, 0.36, 0.5, 0.64, 0.8, 0.92, 1.0];
         let src = &stops[..stops.len().min(8)];
         let warp = |t: f32| {
             if t < 0.5 {
-                0.5 * (2.0 * t).powf(0.625)
+                0.5 * (2.0 * t).powf(0.5)
             } else {
-                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(0.625)
+                1.0 - 0.5 * (2.0 * (1.0 - t)).powf(0.5)
             }
         };
         let color_at = |t: f32| -> Color {
@@ -4007,12 +4008,14 @@ pub(crate) fn bevel_pixels(
             let (w, c0) = if full { (line_w * 0.47, 0.55 * px1) } else { (line_w * 0.34, 0.40 * px1) };
             let line = ((rim_erf((sd + 0.5 - c0) / w) - rim_erf((sd - 0.5 - c0) / w)) * 0.886_227 * w).clamp(0.0, 1.0);
             // p571: the light fades out sooner along the sides (Apple's): it hugs the corners that face the light
-            let fs = f.max(0.0).powi(7);
-            let bs = (-f).max(0.0).powi(7);
+            // p573: the light on the rims ends sooner, as on Apple's glass: it stays on the corners (as bright as
+            // before) and the long sides keep only a faint line
+            let fs = f.max(0.0).powi(16);
+            let bs = (-f).max(0.0).powi(16);
             let din = sd.max(0.0);
             let glow = if sd > 0.0 && din < band { (1.0 - din / band).powi(2) * cov } else { 0.0 };
             let gk = if full { 0.015 + 0.05 * fs + 0.07 * bs } else { 0.01 + 0.035 * fs + 0.05 * bs };
-            let lit = line * (if full { 0.30 } else { 0.26 } + 0.62 * fs + 0.45 * bs) + glow * gk;
+            let lit = line * (if full { 0.18 } else { 0.15 } + 0.75 * fs + 0.55 * bs) + glow * gk;
             // colour: a touch cool where it faces the light, a touch warm on the far side
             let wsum = fs + bs + 1e-4;
             let tw = (fs + bs).min(1.0);
