@@ -1,0 +1,222 @@
+diff --git a/src/dock.rs b/src/dock.rs
+index d58185a..2cc3c83 100644
+--- a/src/dock.rs
++++ b/src/dock.rs
+@@ -1015,7 +1015,7 @@ impl Dock {
+             }
+             if clear {
+                 // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
+-                thin_rims(|| crate::menubar::glass_skin(&p, bar, radius));
++                thin_rims(|| crate::menubar::glass_skin_wordless(&p, bar, radius));
+             } else if self.cfg.glass {
+                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
+                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
+diff --git a/src/glasscap.rs b/src/glasscap.rs
+index 577df41..9817b33 100644
+--- a/src/glasscap.rs
++++ b/src/glasscap.rs
+@@ -1075,6 +1075,11 @@ pub fn source(c: &Compositor) -> Option<ICompositionSurface> {
+     }
+ }
+ 
++/// This PC could not film the screen: there is no live picture until something changes.
++pub fn failed() -> bool {
++    FAILED.with(|f| f.get())
++}
++
+ /// "Something went wrong" (E_FAIL), for a missing piece.
+ pub fn fail() -> windows::core::Error {
+     windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))
+diff --git a/src/host.rs b/src/host.rs
+index dba0d43..5661f60 100644
+--- a/src/host.rs
++++ b/src/host.rs
+@@ -428,6 +428,7 @@ impl Host {
+         // (where the pointer was in the window drawn before is nothing to this one: it says so itself after this, or the
+         // light on its glass comes from above)
+         crate::gfx::set_pointer(None);
++        PLAIN.with(|c| c.set(self.never_live()));
+         LAST_DRAW.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
+         // (its buffers were put away while it was hidden: they come back first)
+         if self.park.parked.get() {
+@@ -998,7 +999,8 @@ impl Host {
+             let amt = match style & 15 {
+                 3 | 11 => amt.max(0.6),
+                 // the launcher's own blur shows even with the edge bend off (it then bends nothing)
+-                4 | 7 | 8 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
++                // (and so do the menus, 9: with the bend off they lost their live glass, and with it what tones down bright light)
++                4 | 7 | 8 | 9 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
+                 6 => amt.max(0.45),
+                 // p552: the gaps' blur: blurred, never bent
+                 10 => 0.002,
+@@ -1014,6 +1016,17 @@ impl Host {
+         self.commit_now();
+     }
+ 
++    /// This window's glass will stay Windows' plain blur (see `plain_glass`).
++    fn never_live(&self) -> bool {
++        if solid() {
++            return false;
++        }
++        // (no more live layers can be made: the pieces that have one keep it)
++        let none_new = BEND_FAILED.load(std::sync::atomic::Ordering::Relaxed)
++            && (self.glass.is_empty() || self.glass.iter().any(|g| g.cap.is_none()));
++        none_new || crate::glasscap::failed() || !crate::glasscap::glass_allowed(self._root.as_raw() as usize)
++    }
++
+     /// p559: some live glass of this window is still waiting to be drawn for the first time.
+     pub fn glass_waiting(&self) -> bool {
+         let key = self._root.as_raw() as usize;
+@@ -1883,6 +1896,18 @@ fn bend_piece(
+     }
+ }
+ 
++thread_local! {
++    /// The window drawing now has only Windows' plain blur behind its glass (see `plain_glass`).
++    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// The glass being drawn now has no live glass and is not about to get any ("Liquid glass" is off, or this PC cannot make or
++/// film it), so nothing turns down bright light behind it: its own dark has to carry the words. Never true while live glass is
++/// only starting, nor for the solid surfaces Windows asks for with its transparency off.
++pub fn plain_glass() -> bool {
++    PLAIN.with(|c| c.get())
++}
++
+ thread_local! {
+     /// p559: the window whose plain blur is hidden while its panel waits for its live glass (0: none)
+     static BASE_HOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+diff --git a/src/menubar.rs b/src/menubar.rs
+index 091a9b7..9aef0a6 100644
+--- a/src/menubar.rs
++++ b/src/menubar.rs
+@@ -360,6 +360,7 @@ fn cc_jelly_moving() -> bool {
+ /// iOS 27's Control Center glass over the blur: a light dark tint for the words, and a milky sheen a little
+ /// brighter at the top (the glass catching the light).
+ fn milk(p: &Painter, r: Rect, rad: f32) {
++    plain_dark(p, r, rad, card_a() * 0.75, PLAIN_DARK);
+     p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a() * 0.75));
+     if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+         p.fill_geometry_vgrad(
+@@ -391,15 +392,24 @@ const CC_SHADE_LIT: f32 = 0.32;
+ const CC_SHADE_FROST: f32 = 0.46;
+ const CC_WORDS_LIT: f32 = 0.82;
+ 
++/// How light it is behind the Control Center's words (without live glass that is not known: as if it were white).
++fn cc_over() -> f32 {
++    if crate::host::plain_glass() {
++        1.0
++    } else {
++        cc_light()
++    }
++}
++
+ /// The shade behind the Control Center's small words now. (Middling screens need hardly more than dark ones: it comes in late.)
+ fn cc_shade() -> f32 {
+     let lit = if clear_glass() { CC_SHADE_LIT } else { CC_SHADE_FROST };
+-    crate::gfx::TEXT_SHADE + (lit - crate::gfx::TEXT_SHADE) * cc_light().powi(3)
++    crate::gfx::TEXT_SHADE + (lit - crate::gfx::TEXT_SHADE) * cc_over().powi(3)
+ }
+ 
+ /// White for the Control Center's fainter words: `a` strong over a dark screen, stronger the lighter it is behind them.
+ fn cc_soft(a: f32) -> Color {
+-    Color::white(a + (CC_WORDS_LIT - a).max(0.0) * cc_light())
++    Color::white(a + (CC_WORDS_LIT - a).max(0.0) * cc_over())
+ }
+ 
+ fn cc_light_moving() -> bool {
+@@ -678,12 +688,17 @@ const HAIR: [(f32, Color); 3] = [
+ /// A piece of clear glass's own look over its live glass: what is behind lifted a touch brighter (most at the top), a little
+ /// dark only over a bright screen (so white words still read), and a fine hairline edge.
+ pub(crate) fn glass_skin(p: &Painter, r: Rect, rad: f32) {
+-    skin(p, r, rad, true);
++    skin(p, r, rad, true, Some((card_a(), PLAIN_DARK)));
++}
++
++/// `glass_skin` for glass without words of its own (the dock's bar): as clear without live glass as with it.
++pub(crate) fn glass_skin_wordless(p: &Painter, r: Rect, rad: f32) {
++    skin(p, r, rad, true, None);
+ }
+ 
+ /// The clear look's glass without its thin edge (the menu bar's lists, the Control Center, the bar's widgets).
+ pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
+-    skin(p, r, rad, false);
++    skin(p, r, rad, false, Some((card_a(), PLAIN_DARK)));
+ }
+ 
+ /// Settings -> "Glass: grey tint": the clear glass drawn toward a soft grey, as Apple's Control Center (off: clear and
+@@ -720,6 +735,19 @@ const MENU_DARK: f32 = 0.34;
+ /// more than the 4.5:1 small words need.
+ const MENU_DARK_LIT: f32 = 0.40;
+ 
++/// How dark glass without live glass is in all, and a menu of it (its fainter words have no shade): white words over a white
++/// window then stand out 4.9 to 1, a menu's faintest 4.5.
++const PLAIN_DARK: f32 = 0.60;
++const PLAIN_MENU_DARK: f32 = 0.72;
++
++/// More dark under a piece of glass that has no live glass, up to `all` with the `own` it brings itself; nothing for live glass
++/// (nor while it is only starting: no flash of dark).
++fn plain_dark(p: &Painter, r: Rect, rad: f32, own: f32, all: f32) {
++    if crate::host::plain_glass() && all > own {
++        p.fill_rounded(r, rad, Color::black(1.0 - (1.0 - all) / (1.0 - own)));
++    }
++}
++
+ /// A menu's dark now: more the lighter the screen is behind it.
+ fn menu_dark() -> f32 {
+     MENU_DARK + (MENU_DARK_LIT - MENU_DARK) * glass_light()
+@@ -746,11 +774,16 @@ pub(crate) fn with_light<T>(k: Option<f32>, f: impl FnOnce() -> T) -> T {
+     LIGHT_HERE.with(|c| c.set(old));
+     out
+ }
+-fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
++/// (`words`: how dark it is by itself and how dark it must be without live glass, for `plain_dark`; None: no words on it)
++fn skin(p: &Painter, r: Rect, rad: f32, edge: bool, words: Option<(f32, f32)>) {
++    if let Some((own, all)) = words {
++        plain_dark(p, r, rad, own, all);
++    }
+     // (the glass's own colour: the same on every piece, grey or not as set)
+     glass_fill(p, r, rad);
+     // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
+-    if !crate::glasscap::running() {
++    // (nor where the dark carries the words: the white would take away from it)
++    if !crate::glasscap::running() && !(words.is_some() && crate::host::plain_glass()) {
+         if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+             p.fill_geometry_vgrad(
+                 &g,
+@@ -789,6 +822,8 @@ fn milk_clear(p: &Painter, r: Rect, rad: f32) {
+     let k = cc_light();
+     let w = 0.40 + 0.60 * k;
+     p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a() * (0.22 + 0.55 * (1.0 - k))));
++    // (its frost is white: more under it)
++    plain_dark(p, r, rad, 0.0, 0.70);
+     if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+         p.fill_geometry_vgrad(
+             &g,
+@@ -6852,7 +6887,8 @@ fn dropdown(
+     if clear_glass() {
+         // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
+         p.fill_rounded(panel, MENU_R, Color::black(menu_dark()));
+-        glass_skin_bare(p, panel, MENU_R);
++        let own = 1.0 - (1.0 - menu_dark()) * (1.0 - card_a());
++        skin(p, panel, MENU_R, false, Some((own, PLAIN_MENU_DARK)));
+     } else {
+         p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
+         // (macOS 27 in dark mode: a dark frosted glass)
+@@ -7481,7 +7517,7 @@ fn draw_control(
+         lay.add = add;
+         // (straight on the clear gap between the tiles, which nothing darkens: over a light screen it needs more shade)
+         let was = p.shade;
+-        p.shade += (0.62 - p.shade).max(0.0) * cc_light().powi(3);
++        p.shade += (0.62 - p.shade).max(0.0) * cc_over().powi(3);
+         p.text(
+             "Click to resize \u{b7} Drag to move",
+             Rect::new(x0, y + 34.0, 362.5, 24.0),
+@@ -7734,6 +7770,7 @@ fn draw_wid(
+     bglass(lay, r, 36.0);
+     lay.rims.push((r, 36.0));
+     // (the same glass as every other piece: grey or not as set)
++    plain_dark(p, r, 36.0, card_a(), PLAIN_DARK);
+     if clear_glass() {
+         glass_fill(p, r, 36.0);
+     } else {
