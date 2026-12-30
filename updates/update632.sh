@@ -3150,14 +3150,14 @@ cat > /tmp/p632_notes.md <<'NOTES'
 
 The launcher, Siri, Quick Look, the dock's names and Mission Control in macOS 27's own sizes, measured on Apple's pictures and videos and on those of three review sites.
 
-- **Launcher:** the results are exactly as wide as the search bar, with Apple's rows, corners and gaps. The small buttons on top share the row evenly. The chosen file shows its kind, size, date and folder below the list.
+- **Launcher:** the results are exactly as wide as the search bar, with Apple's rows, corners and gaps. The small buttons on top share the row evenly. Every file shows its kind, size, date and folder under its name.
 - **Siri panel and window:** Apple's buttons, bubble with its little point, text sizes and spaces. The panel keeps the size and corners you chose.
 - **Glass buttons:** they swell a little and light up while pressed, as Apple's do. They shrank before.
 - **Quick Look:** the window is as large as the picture asks for, with a thin frame and no empty space round it.
 - **Dock names:** Apple's label with the little pointer down to the icon, in regular words.
 - **Mission Control:** Apple's bar, small desktops and blue ring.
 - **Fixed:** the app could stop while a very thin piece of glass was drawn (since 627), and three rarer cases like it.
-- **Fixed:** the calculator and weather cards sat too low in the small search bar.
+- **Fixed:** the calculator and weather cards were in the wrong place in the small search bar.
 
 Also new since 611 (updates 612 to 631):
 
