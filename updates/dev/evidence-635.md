@@ -14,7 +14,7 @@ Only Mac pictures count. A film frame counts as one picture.
 | Desktop widgets | 9 | Sizes, letters, greys; the temperature is thin and the high comes before the low |
 | Dark glass for the dock in dark mode | 11 | 2,500 places over one and the same desktop: 0.94 of the light glass, less 17 of 255 |
 | Dark glass for the app switcher and the lists' frames | 0 of its own (five short) | No picture of them in dark mode found: they take the dock's and the menus' dark glass |
-| Launcher over a white page: 3D look, fade, middle | 1 measured in full (four short) | A film frame: 17 of 255 at the bar's top, 131 to 201 down the results |
+| Launcher over a white page: 3D look, fade, middle | 1 measured in full (four short) | A film frame: 17 of 255 at the bar's top, 125 to 195 down the results |
 | The thinking pill's black-to-clear fade | 6 | Film frames over white windows: 8, 30, 58, 88 and 117 of 255 on the way down |
 | Siri's panel: blur and fade | 9 | Your picture, five film frames, three from the web: the blur grows from the edge inwards, 9.5 pt at its most |
 | Siri's panel: pictures, sites, the row under an answer | 9 | Six film frames and three pictures of an article |
